@@ -54,6 +54,8 @@ Manina AI 是一套开源的「AI 操作真 iPhone」方案，核心是一块 ES
 
 **兼容性**：本项目保留上游的 AirPlay 接收转发与 CLI 链路，固件层面与 Manina AI App、`esp32agent` 命令行保持兼容。日常使用走上面的电脑端闭环；需要时也可以切回 App 模式——手机镜像投给板子、由 App 决策操作，两种方式共用同一块板子和同一套配对记录，不用刷不同固件。
 
+**指针校准**：蓝牙 HID 是相对坐标（免校准的绝对指针上游仅支持 USB），必须先校准。在兼容底座之上，本项目新增电脑端截屏校准：投屏到 Windows 后截屏看指针，自动归零、测移动映射、点按后截图验证微调，全程无需手动。详见 [`docs/pc-pointer-calibration.md`](docs/pc-pointer-calibration.md)。
+
 ## 硬件
 
 目标板：**立创·实战派 ESP32-S3**（`LCKFB-SZPI-ESP32-S3-VA`）
