@@ -1,13 +1,19 @@
 # Firmware TODO
 
-## P0 — 硬件信息确认（阻塞项）
+## P0 — 硬件信息确认
 
-- [ ] 确认屏幕尺寸、分辨率、驱动芯片、接口类型
-- [ ] 确认显示引脚：CS / DC / RST / SCK / MOSI / MISO / BL / TE
-- [ ] 确认是否带触摸；触摸芯片、总线、引脚、中断/复位
-- [ ] 确认板上按键数量与 GPIO
-- [ ] 确认背光控制方式、电池接口、充电与电量检测方式
-- [ ] 将确认结果填入 `boards/user_esp32s3_display/board_config.h`，禁止猜测引脚
+- [x] 立创·实战派 ESP32-S3：ST7789 2.0" IPS 240×320 SPI、FT6336 电容触摸 I2C 0x38
+- [x] 引脚：MOSI40/CLK41/DC39/BL42（低有效），CS 经 PCA9557(0x19) bit0，I2C SDA1/SCL2，BOOT 按键 GPIO0
+- [x] 已填入 `boards/lckfb_szpi_esp32s3/board_config.h`
+- [ ] 实机验证：触摸轴向映射、MADCTL 方向、面板偏移、背光极性
+- [ ] 电池/充电/电量检测方式（状态页暂不显示电量）
+
+## 进度（2026-12-26）
+
+- [x] 自有 UI 模块 `src/ui/board_ui.cpp`：状态/配对/槽位/确认四页，触摸点按，BOOT 长按配对兜底
+- [x] `src/ui/ui_ble_adapter.h` 接口契约（open_pairing/switch/clear_slot/clear_all）
+- [ ] 上游 Fork 集成：**阻塞**——上游仓库触发执行风险检查，需用户明确同意后才能复制/编译其代码
+- [ ] 适配层实现（ble_pair_open + 槽位模型 + 单槽删除）随 Fork 集成一起做
 
 ## P0 — 头条需求
 
