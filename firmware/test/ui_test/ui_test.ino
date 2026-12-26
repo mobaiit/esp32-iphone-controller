@@ -1,8 +1,8 @@
 // Standalone compile/smoke test for the onboard UI module (stub BLE adapter).
 // Build: arduino-cli compile --fqbn esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,USBMode=hwcdc,CDCOnBoot=cdc firmware/test/ui_test
-#include "../../src/ui/board_ui.h"
-#include "../../src/ui/ui_ble_adapter.h"
-#include "../../src/ui/board_ui.cpp"
+#include "../../hid_bridge/src/boardui/board_ui.h"
+#include "../../hid_bridge/src/boardui/ui_ble_adapter.h"
+#include "../../hid_bridge/src/boardui/board_ui.cpp"
 #include <cstring>
 
 // --- stub adapter: pairing window timer only, no real BLE ---

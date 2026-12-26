@@ -2,7 +2,7 @@
 
 一款带屏幕的 ESP32-S3 iPhone 控制器：屏幕显示设备自身的连接状态，并在设备上直接管理蓝牙配对与多台已绑定 iPhone 的切换。手机画面镜像仍由 AirPlay 发送到电脑/App，**不在 ESP32 屏幕上显示手机镜像**。
 
-> 状态：目标板已确认（立创·实战派 ESP32-S3，ST7789 320×240 + FT6336 触摸，引脚见 `firmware/boards/lckfb_szpi_esp32s3/board_config.h`）。自有 UI 模块已写（`firmware/src/ui/`：状态页/配对页/槽位页/确认页，点「配对」随时开窗、槽位切换/清除走 `ui_ble_adapter.h` 接口）。上游 Fork 集成待用户确认后进行（上游代码触发执行风险检查，需明确同意才能复制/编译）；尚未上传 GitHub，尚未刷机。
+> 状态：目标板已确认（立创·实战派 ESP32-S3，ST7789 320×240 + FT6336 触摸）。上游 `hardware/hid_bridge` 已 Fork 进 `firmware/hid_bridge/`，屏幕 UI 在 `firmware/hid_bridge/src/boardui/`，点屏配对/槽位切换/单槽清除已实现并本地编译通过（1,571,965 B，见 `firmware/BUILD.md`）。尚未刷机，实机验证待做。
 
 ## 头条需求：配对随时打开，切换不再重启
 
@@ -188,3 +188,9 @@ HID_CONNECTED
 3. 第一版是否保留 AirPlay + esp32agent CLI 兼容？还是先做 BLE-HID-only 的简化版？
 4. 手机槽位数量：4 个是否足够？
 5. 配对窗口默认时长：180 秒是否合适？
+
+## 来源与许可证
+
+Based on [ESP32 iPhone Agent](https://github.com/onehumanbeing/esp32-iphone-agent) by Henry Yuan.
+
+主体 MIT（见 `LICENSE`/`NOTICE`）；`firmware/hid_bridge/src/airplay/` 为 GPL-3.0，发布含 AirPlay 的固件二进制须按 GPL-3.0 提供对应源码。公开演示/视频/帖子请注明上游来源。

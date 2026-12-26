@@ -1,0 +1,6 @@
+firmware/hid_bridge/secrets.h
+firmware/hid_bridge/build/
+firmware/test/ui_test/build/
+*.bin
+*.elf
+*.map

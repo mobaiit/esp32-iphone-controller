@@ -1,15 +1,8 @@
-# Firmware source placeholder
+# Firmware layout
 
-This directory intentionally contains no copied upstream code yet.
-
-Planned modules:
-
-- `ui/` — status, pairing, slot and settings screens; emits user events only.
-- `ble_manager/` — on-demand pairing, bonded-slot switching, disconnect, clear bonds.
-- `status/` — single `DeviceStatus` model shared by screen, CLI status and logs.
-
-Before implementation:
-
-1. Confirm screen driver/pins/touch/buttons and fill in the board config header.
-2. Decide fork baseline, repository name, public/private, and AirPlay/CLI compatibility.
-3. Preserve upstream LICENSE/NOTICE and GPL-3.0 obligations if AirPlay code is retained.
+- `hid_bridge/` — the full firmware sketch: upstream fork (MIT; `src/airplay/`
+  GPL-3.0) + our screen UI in `src/boardui/`, `ui_adapter.cpp`, and the
+  slot/pairing changes in `ble_link.cpp`. Build: see `../BUILD.md`.
+- `boards/lckfb_szpi_esp32s3/board_config.h` — target board pins.
+- `test/ui_test/` — standalone UI compile/smoke test with a stub adapter.
+- `include/` — early interface sketches, superseded by `hid_bridge/src/boardui/`.
