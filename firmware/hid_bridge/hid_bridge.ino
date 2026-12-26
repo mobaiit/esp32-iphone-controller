@@ -30,6 +30,7 @@
 #include "ota.h"
 #include "version.h"
 #include "src/airplay/airplay.h"
+#include "netprov.h"
 #include "src/hid/arbiter.h"
 #include "src/hid/pace.h"
 #include "src/hid/type_budget.h"
@@ -635,8 +636,9 @@ String statusJson(bool full, char who) {
   snprintf(s + len - 1, sizeof s - len + 1, ",\"name\":\"%s %s\"}", receiverName.c_str(), board_suffix().c_str());
 #ifdef LCKFB_SZPI
   len = strlen(s);
-  snprintf(s + len - 1, sizeof s - len + 1, ",\"pair\":%lu,\"slot\":%d}", (unsigned long)(ble_pair_left_ms() / 1000),
-           ble_ui_current_slot());
+  snprintf(s + len - 1, sizeof s - len + 1, ",\"pair\":%lu,\"pairk\":%d,\"pairo\":%d,\"slot\":%d}",
+           (unsigned long)(ble_pair_left_ms() / 1000), ble_pair_outcome_kind(),
+           ble_pair_outcome(), ble_ui_current_slot());
 #endif
   // AirPlay audio: packets, sound segments, a segment going on, sender volume (dB), records lost to the app
   airplay_audio_stats au = airplay_audio();
@@ -763,6 +765,7 @@ void setup() {
   receiverName = boardName();
 
   net_begin();
+  netprov_begin();  // provisioning page while in hotspot mode
   if (!video_begin()) board_log("video: no PSRAM for the GOP buffer");
   if (!wv_begin()) board_log("video: Wi-Fi video channel failed to start");
 #ifndef HID_TRANSPORT_BLE
@@ -807,26 +810,35 @@ void loop() {
     ESP.restart();
   }
   net_poll();
+  netprov_poll();
 #ifdef LCKFB_SZPI
   {
     static uint32_t uiAt;
-    if (millis() - uiAt >= 500) {
+    if (millis() - uiAt >= 100) {  // fast snapshot: slot switch state flips at once, not up to 500 ms later
       uiAt = millis();
       board_ui::Status st;
       st.hid_connected = hid_ble() && ble_hid_ready();
       st.cli_connected = cli_slot() >= 0;
       snprintf(st.cli_via, sizeof st.cli_via, "%s", cli_wifi() ? "WiFi" : cli_slot() == CLI_USB_SLOT ? "USB" : "BLE");
-      st.wifi_connected = net_up();
+      st.cli_paired_count = cli_paired_count();
+      cli_current_label(st.cli_paired_label, sizeof st.cli_paired_label);
+      st.wifi_connected = strcmp(net_mode(), "sta") == 0;
+      snprintf(st.wifi_mode, sizeof st.wifi_mode, "%s", net_mode());
+      snprintf(st.ap_ssid, sizeof st.ap_ssid, "%s", net_ap_ssid().c_str());
       snprintf(st.ip, sizeof st.ip, "%s", net_ip().c_str());
       st.airplay = airplay_state();
       snprintf(st.ble_name, sizeof st.ble_name, "%s %s", receiverName.c_str(), board_suffix().c_str());
       snprintf(st.fw_version, sizeof st.fw_version, "%s", FW_VERSION);
-      BleUiSlot slots[4];
-      ble_ui_slots(slots);
-      for (int i = 0; i < 4; i++) {
+      st.pair_outcome = ble_pair_outcome();
+      st.pair_kind = ble_pair_outcome_kind();
+      st.pair_left_s = (int)(ble_pair_left_ms() / 1000);
+      BleUiSlot slots[BLE_UI_MAX_SLOTS];
+      st.slot_count = ble_ui_slots(slots, BLE_UI_MAX_SLOTS);
+      for (int i = 0; i < st.slot_count && i < board_ui::Status::kMaxSlots; i++) {
         st.slots[i].bonded = slots[i].bonded;
         st.slots[i].connected = slots[i].connected;
         st.slots[i].current = slots[i].current;
+        snprintf(st.slots[i].name, sizeof st.slots[i].name, "%s", slots[i].name);
       }
       board_ui::set_status(st);
     }
@@ -916,7 +928,10 @@ void loop() {
 #if DEBUG_SERIAL
   unsigned long started = millis();
 #endif
+  board_log("dbg: exec %c %.32s", who, line.c_str());
+  uint32_t dbgExecT0 = millis();
   String reply = id.toInt() || id == "0" ? board(rest, id, who) : "err missing request id";
+  board_log("dbg: exec done %lums reply %.24s", (unsigned long)(millis() - dbgExecT0), reply.c_str());
   if (reply.length()) {
     if (!rest.startsWith("result")) keepReply(id, reply, who);
     ble_reply_timing(recv, popped - recv, millis() - popped);

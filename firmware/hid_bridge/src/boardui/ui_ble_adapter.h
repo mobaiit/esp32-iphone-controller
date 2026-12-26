@@ -10,7 +10,9 @@
 namespace ui_ble {
 
 // Open a fresh pairing window (bonds kept). window_ms is a safety countdown.
-bool open_pairing(uint32_t window_ms);
+// kind: 1 = phone (app identity, HID), 2 = computer (CLI identity, commands).
+bool open_pairing(uint32_t window_ms, int kind = 1);
+int pairing_kind();             // kind of the open window, 0 when closed
 void close_pairing();
 uint32_t pairing_left_ms();     // 0 when closed
 bool pairing_open();
@@ -21,5 +23,13 @@ bool switch_to_slot(int slot);
 void disconnect_current();      // keep the bond
 bool clear_slot(int slot);      // delete only this slot's bond + metadata
 void clear_all_bonds();
+void clear_computers();         // delete paired-computer (CLI) records only; phones kept
+
+// Provisioning: open passwordless hotspot + config page (180 s cap in netcfg).
+void open_provisioning();
+void close_provisioning();
+
+// UI flow events go through the core log (tag "ui:"), never Serial directly.
+void log_line(const char *line);
 
 }  // namespace ui_ble

@@ -73,7 +73,7 @@ Manina 的生态比较完整：App 负责配对引导、设备管理和模型调
 
 **兼容性**：本项目保留上游的 AirPlay 接收转发与 CLI 链路，固件层面与 Manina AI App、`esp32agent` 命令行保持兼容。日常使用走上面的电脑端闭环；需要时也可以切回 App 模式——手机镜像投给板子、由 App 决策操作，两种方式共用同一块板子和同一套配对记录，不用刷不同固件。
 
-**指针校准**：蓝牙 HID 是相对坐标（免校准的绝对指针上游仅支持 USB），必须先校准。在兼容底座之上，本项目新增电脑端截屏校准：投屏到 Windows 后截屏看指针，自动归零、测移动映射、点按后截图验证微调，全程无需手动。详见 [`docs/pc-pointer-calibration.md`](docs/pc-pointer-calibration.md)。
+**指针校准**：蓝牙 HID 是相对坐标（免校准的绝对指针上游仅支持 USB），必须先校准。在兼容底座之上，本项目新增电脑端截屏校准：投屏到 Windows 后截屏看指针，自动归零、测移动映射、点按后截图验证微调，全程无需手动。实现为三点定位法（归零后指针走 200/400/600 counts、截图量落点、拟合 span/offset），代码在 [`pc/pointer_calibration.py`](pc/pointer_calibration.py)，详见 [`docs/pc-pointer-calibration.md`](docs/pc-pointer-calibration.md)。
 
 ## 硬件
 
@@ -130,11 +130,12 @@ Manina 的生态比较完整：App 负责配对引导、设备管理和模型调
 - [x] 屏幕状态页、点屏配对、手机槽位切换、单槽/全部清除
 - [x] 全固件集成编译，兼容 Manina App 与 esp32agent CLI
 - [ ] 实机验证：触摸方向、配对落槽、切换抢占、AirPlay/CLI 回归
+- [x] 电脑端三点指针校准工具（`pc/`，含单元测试，未实机验证）
 - [ ] 断开当前手机的屏幕按钮
 - [ ] OTA、恢复模式、日志导出
 
 ## 致谢与许可证
 
-Based on [ESP32 iPhone Agent](https://github.com/onehumanbeing/esp32-iphone-agent) by Henry Yuan (Manina AI).
+Based on [ESP32 iPhone Agent](https://github.com/onehumanbeing/esp32-iphone-agent) by Henry Yuan (Manina AI). 电脑端三点指针校准的思路借鉴 [hi-unc1e/esp32-iphone-agent](https://github.com/hi-unc1e/esp32-iphone-agent)，代码为本项目自实现，特此致谢。
 
 主体代码为 MIT 许可证，见 [`LICENSE`](LICENSE) 与 [`NOTICE`](NOTICE)；`firmware/hid_bridge/src/airplay/` 为 UxPlay 移植的 GPL-3.0 代码，发布包含 AirPlay 的固件二进制时须按 GPL-3.0 提供对应源码。公开演示、视频或帖子请注明上游来源。

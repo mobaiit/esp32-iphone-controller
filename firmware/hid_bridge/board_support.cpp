@@ -67,7 +67,7 @@ uint8_t board_battery_percent() {
 
 const char *board_status_fields() {
 #ifdef LCKFB_SZPI
-  return ",\"board\":\"lckfb-szpi\",\"ui\":1";
+  return ",\"board\":\"lckfb-szpi\",\"ui\":2";  // ui 2: status/control panels split, pairing result page
 #elif defined(M5_STOPWATCH)
   return ",\"board\":\"stopwatch\",\"ui\":1,\"ota\":1";  // ui: it takes `ui <json>` and sends `btn` lines; ota: `ota on`
 #elif defined(ZECTRIX_NOTE4)

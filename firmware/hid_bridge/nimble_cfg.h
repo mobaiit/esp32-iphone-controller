@@ -30,14 +30,15 @@
 #undef CONFIG_BT_NIMBLE_LOG_LEVEL_INFO
 #define CONFIG_BT_NIMBLE_LOG_LEVEL 5
 #define CONFIG_NIMBLE_CPP_LOG_LEVEL 0
-// Room for the phone, a replacement phone and Macs running the debug harness: with 3, a new bond pushed out
-// the oldest (the phone), which then failed to encrypt until it forgot the board (2026-10-20).
+// Bond store ceiling for the phone slots (no artificial slot limit in the UI; this is the real cap,
+// shared with Mac/CLI bonds). 24 bonds x ~112 B + 120 CCCDs x ~48 B in the 20 KB NVS partition fits
+// with room for prefs; slots unused for 180 days are expired by ble_link.cpp so it does not fill up.
 #undef CONFIG_BT_NIMBLE_MAX_BONDS
-#define CONFIG_BT_NIMBLE_MAX_BONDS 8
-#define MYNEWT_VAL_BLE_STORE_MAX_BONDS 8
+#define CONFIG_BT_NIMBLE_MAX_BONDS 24
+#define MYNEWT_VAL_BLE_STORE_MAX_BONDS 24
 #undef CONFIG_BT_NIMBLE_MAX_CCCDS
-#define CONFIG_BT_NIMBLE_MAX_CCCDS 48
-#define MYNEWT_VAL_BLE_STORE_MAX_CCCDS 48
+#define CONFIG_BT_NIMBLE_MAX_CCCDS 120
+#define MYNEWT_VAL_BLE_STORE_MAX_CCCDS 120
 // One legacy advertising set (ble_link.cpp): extended advertising also turns on the controller's BLE 5.0 features,
 // ~9 KB of internal RAM in all (measured 2026-10-21).
 #undef CONFIG_BT_NIMBLE_EXT_ADV

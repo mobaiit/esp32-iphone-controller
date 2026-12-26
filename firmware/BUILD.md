@@ -85,3 +85,56 @@ Back up current firmware first:
 - Everything BLE on real phones: screen pairing landing in a slot, iOS
   auto-reconnect after switch/disconnect, old phone nearby trying to reclaim
   HID, AssistiveTouch device naming, AirPlay + CLI regression.
+
+## Phone slots: no fixed count, 180-day expiry (2026-12-26)
+
+- UI slot list is dynamic; the real ceiling is the NimBLE bond store,
+  raised 8 -> 24 bonds / 48 -> 120 CCCDs in `nimble_cfg.h` (fits the 20 KB
+  NVS partition; shared with Mac/CLI bonds). Slot page scrolls 4 rows/page
+  with `<` `>` buttons and a page indicator.
+- Each slot records last encrypted connect (`uislots` s2/names2, migrated
+  from the old 4-slot s/names). Idle over 180 days -> bond + slot deleted
+  (checked at boot and hourly via `ble_ui_slots` cadence).
+- Time source: SNTP (`ntp.aliyun.com`, `pool.ntp.org`) once Wi-Fi STA gets
+  an IP; fallback estimates from last known epoch + cumulative powered-on
+  time persisted hourly. A board that never had either stamps slots when
+  the clock first lands, so nothing expires before then.
+- Flashed app partition only, Hash verified. Not yet verified on hardware:
+  >4 phones listed/scrolled, SNTP landing, expiry (needs a faked old stamp).
+
+## Architecture/UI split build (2026-12-26, flashed)
+
+Status/control panels split (ui:2), pairing outcome state machine
+(`pairo`/`pairk` in status JSON), flow result pages, UI task on the
+8 s task watchdog. Design + Espressif对照: `docs/system-architecture.md`.
+Build: 1,659,838 bytes (52% of 3 MB app), globals 128,584 bytes.
+Flashed app partition only via COM8 460800, Hash verified; BLE CLI
+identity advertising after boot (helper scan -37 dBm). Note: /tmp may
+be full on the build VM; use a workspace output dir + TMPDIR there.
+
+## CLI link robustness + pairing UX (2026-12-26 late, flashed)
+
+Intermittent CLI ping failures traced to `cli_send_ctrl`: status (1 Hz)
+and replies share the 'B' frame counter, and a notify that timed out
+waiting for NimBLE host buffers dropped the whole CLI session. The
+helper rejects counter gaps, so the fix keeps the wire protocol: on BLE
+a failed notify means the frame was never queued, so only that frame is
+dropped and the counter advances only for frames that went out (no gap,
+no nonce reuse of a transmitted frame). TCP/USB partial sends still drop
+(byte-stream desync). Incoming counter gaps resync forward; replays are
+ignored. Command queue full now answers `<id> err busy` instead of a
+silent drop. TX task drains all replies before status; status notify
+timeout 500 -> 150 ms. Screen: brightness needs a ~0.6 s still long-press
+before sliding; pairing cancel returns straight to the control panel,
+timeout/success results return there too; tapping 配对手机/配对电脑 with
+an existing pairing shows a detail page (current device, one state
+未连接/等待配对/已连接) and asks before re-pairing; that single state
+wording is used on status, control, pairing and detail pages. Current
+computer tracked in cli_link (`last` NVS key, label `PC-XXXX`).
+Build: 1,662,674 bytes (52% of 3 MB app), globals 128,768 bytes.
+Flashed app partition only via COM8 460800, Hash verified, NVS kept.
+Also: BLE supervision timeout 4 s -> 10 s, advertise() never blocks the
+TX task on advLock (50 ms cap, retried next loop), disconnect reason and
+granted conn params go to the board log, and a newly authenticated paired
+computer takes the CLI session over instead of being dropped when another
+paired client (e.g. an esp32agent daemon) still holds it.

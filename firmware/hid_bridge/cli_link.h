@@ -14,6 +14,8 @@ bool cli_wifi();                                          // that session runs o
 uint16_t cli_mtu();                                       // its link's MTU (23 without one)
 void cli_drop();                                          // drops the CLI's links
 void cli_forget_all();                                    // unpair: every client must pair again
+int cli_paired_count();                                   // paired-computer records held
+void cli_current_label(char *dst, size_t cap);            // "PC-XXXX" of the current computer, "" if none
 // Sealed board → CLI frames. Control (replies, status) only from the BLE TX task; video only from the video task:
 // each stream's counter then grows in send order.
 bool cli_send_ctrl(char kind, const char *text, size_t n, uint32_t timeout_ms);

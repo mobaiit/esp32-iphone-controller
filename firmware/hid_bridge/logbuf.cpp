@@ -5,7 +5,7 @@
 #include "src/log/logring.h"
 
 static const size_t PAGE_MAX = 400;  // escaped text per reply; under the reply cap (514) with the header
-#ifdef M5_STOPWATCH
+#if defined(M5_STOPWATCH) || defined(LCKFB_SZPI)
 // In PSRAM, and bigger: its internal RAM is short, and 8 KB held only ~70 s, so a stall was gone before anyone looked
 // (2026-11-22). Allocated with the first line; until then (or without PSRAM) lines go only to serial and the app.
 static const size_t RING_SIZE = 64 * 1024;

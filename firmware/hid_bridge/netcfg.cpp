@@ -31,6 +31,10 @@ static uint32_t changedAt = 0;
 static bool readvertise = false;
 // STA retries back off: a tight reconnect loop starves BLE, which shares the radio.
 static uint32_t retryAt = 0, retryGap = 5000;
+// Provisioning: passwordless hotspot, only while the screen's 配网 page is
+// open (180 s cap, or until saved/cancelled). Normal AP keeps its password.
+static bool provOpen = false, provWasSta = false;
+static uint32_t provUntil = 0;
 
 String board_suffix() {
   uint8_t mac[6];
@@ -97,7 +101,7 @@ static void startWifi() {
     WiFi.begin(staSsid.c_str(), staPass.c_str());
   } else {
     WiFi.mode(WIFI_AP);
-    WiFi.softAP(apSsid.c_str(), apPass.c_str(), 6, 0, 4);
+    WiFi.softAP(apSsid.c_str(), provOpen ? "" : apPass.c_str(), 6, 0, 4);
     // The phone is centimetres away and powers the board: low TX power cuts the current peaks that made the
     // phone drop its USB power (the board then came back with reset reason "power-on").
     WiFi.setTxPower(WIFI_POWER_5dBm);
@@ -124,6 +128,10 @@ void net_begin() {
 #if DEBUG_SERIAL
   WiFi.onEvent(logWifi);
 #endif
+  // Wall clock for the 180-day phone-slot expiry (ble_link.cpp): SNTP as soon as STA has an IP.
+  WiFi.onEvent([](arduino_event_id_t e, arduino_event_info_t) {
+    if (e == ARDUINO_EVENT_WIFI_STA_GOT_IP) configTime(0, 0, "ntp.aliyun.com", "pool.ntp.org");
+  });
   prefs.begin("agent", false);
   apSsid = prefs.getString("ap_ssid", "");
   apPass = prefs.getString("ap_pass", "");
@@ -203,8 +211,21 @@ static void retrySta() {
   retryAt = millis() + retryGap;
 }
 
+static void closeProvisioning() {
+  if (!provOpen) return;
+  provOpen = false;
+  mode = (provWasSta && staSsid.length()) ? "sta" : "ap";
+  lan_set_station(mode == "sta");
+  airplay_stop_advertising();
+  startWifi();
+  changedAt = millis();
+  readvertise = true;
+  board_log("netprov: closed, back to %s", mode.c_str());
+}
+
 void net_poll() {
   retrySta();
+  if (provOpen && (int32_t)(millis() - provUntil) >= 0) closeProvisioning();
   // a station is up once it has an address
   if (readvertise && net_up() && millis() - changedAt > 1500) {
     readvertise = false;
@@ -217,6 +238,21 @@ void net_poll() {
   if (j.isEmpty()) return;
   String m = jsonStr(j, "mode");
   String wasMode = mode, wasSsid = staSsid;
+  if (m == "apopen") {  // screen 配网 page: open hotspot, 180 s cap
+    provWasSta = mode == "sta";
+    provOpen = true;
+    provUntil = millis() + 180000;
+    mode = "ap";
+    lan_set_station(false);
+    airplay_stop_advertising();
+    startWifi();
+    changedAt = millis();
+    readvertise = true;
+    board_log("netprov: open hotspot %s", apSsid.c_str());
+    return;
+  }
+  if (m == "apclose") { closeProvisioning(); return; }
+  if (m == "sta") provOpen = false;  // saved from the page: done provisioning
   if (m == "ap" || m == "off") {
     mode = m;
   } else if (m == "sta" && jsonStr(j, "ssid").length()) {
@@ -259,7 +295,7 @@ bool net_set_owner(uint32_t ip) {
 String net_json(bool vtok) {
   bool sta = mode == "sta";
   String j = String("{\"mode\":\"") + mode + "\",\"ssid\":\"" + jsonEsc(sta ? staSsid : apSsid) + "\",\"pass\":\"" +
-             jsonEsc(sta ? staPass : apPass) + "\",\"ip\":\"" + net_ip() + "\"";
+             jsonEsc(sta ? staPass : (provOpen ? String("") : apPass)) + "\",\"ip\":\"" + net_ip() + "\"";
   return j + (vtok ? ",\"vtok\":\"" + wv_token() + "\"}" : "}");
 }
 
@@ -268,6 +304,10 @@ const char *net_mode() {
   return "ap";
 }
 
+bool net_provisioning() { return provOpen; }
+String net_ap_ssid() { return apSsid; }
+String net_ap_pass() { return apPass; }
+String net_sta_ssid() { return staSsid; }
 String net_ip() { return mode == "sta" ? WiFi.localIP().toString() : WiFi.softAPIP().toString(); }
 int net_peers() { return mode == "sta" ? WiFi.status() == WL_CONNECTED : WiFi.softAPgetStationNum(); }
 bool net_up() { return mode == "sta" ? WiFi.status() == WL_CONNECTED : true; }

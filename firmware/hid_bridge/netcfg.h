@@ -8,7 +8,11 @@ void net_begin();
 void net_poll();                         // call from loop(): applies a pending `net` write
 String net_json(bool vtok = true);       // value of the `net` characteristic (the CLI gets it without vtok)
 void net_request(const String &json);    // `net` write; applied by net_poll()
-const char *net_mode();                  // "ap" | "sta" | "none" (station not connected)
+const char *net_mode();
+String net_ap_ssid();                    // hotspot name (provisioning / mirroring via hotspot)
+String net_ap_pass();
+String net_sta_ssid();
+bool net_provisioning();                 // open (passwordless) provisioning hotspot is up                   // home network name when in station mode                  // "ap" | "sta" | "none" (station not connected)
 String net_ip();
 int net_peers();                         // stations on our SoftAP, or 1 when connected as a station
 bool net_up();                           // has an IP address

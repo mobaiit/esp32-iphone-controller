@@ -19,6 +19,7 @@
 #include <NimBLEDevice.h>
 #include <Preferences.h>
 #include "nimble/nimble/host/include/host/ble_hs.h"
+#include "nimble/nimble/host/include/host/ble_gatt.h"
 #ifdef HID_TRANSPORT_BLE
 extern "C" {
 #include "nimble/nimble/host/src/ble_hs_priv.h"  // one link's ATT channel (hideHidFrom)
@@ -32,7 +33,7 @@ extern "C" {
 static_assert(MYNEWT_VAL(MSYS_1_BLOCK_COUNT) == 64 && MYNEWT_VAL(MSYS_1_BLOCK_SIZE) == 320,
               "nimble_cfg.h not applied: build with hardware/flash.sh");
 static_assert(MYNEWT_VAL(MSYS_2_BLOCK_COUNT) == 0 && MYNEWT_VAL(BLE_TRANSPORT_ACL_FROM_LL_COUNT) == 24, "nimble_cfg.h");
-static_assert(MYNEWT_VAL(BLE_STORE_MAX_BONDS) == 8, "nimble_cfg.h: bond slots");
+static_assert(MYNEWT_VAL(BLE_STORE_MAX_BONDS) == 24, "nimble_cfg.h: bond slots");
 static_assert(MYNEWT_VAL(BLE_ATT_PREFERRED_MTU) == 517 && MYNEWT_VAL(BLE_HS_LOG_LVL) == 5, "nimble_cfg.h");
 static_assert(MYNEWT_VAL(BLE_MAX_CONNECTIONS) == 5 && !MYNEWT_VAL(BLE_ROLE_OBSERVER), "nimble_cfg.h: handles");
 static_assert(!MYNEWT_VAL(BLE_EXT_ADV), "nimble_cfg.h: one legacy advertising set");
@@ -44,7 +45,7 @@ const uint32_t SLOW_REPLY_MS = 250;
 const size_t TEXT_MAX = 514;               // MTU 517 - 3
 const uint32_t VIDEO_TIMEOUT_MS = 1500;    // a full buffer waits; only a stalled link drops the chunk
 const uint32_t REPLY_TIMEOUT_MS = 3000;    // replies retry this long (video is paused meanwhile)
-const uint32_t STATUS_TIMEOUT_MS = 500;    // a newer status replaces it a second later anyway
+const uint32_t STATUS_TIMEOUT_MS = 150;    // a newer status replaces it a second later; never block replies long for it
 const int MBUF_RESERVE = 16;               // of 64 msys blocks; video never takes these
 const int VIDEO_CTRL_PKTS = 8;             // ACL packets video may have in the controller while commands flow
 const uint32_t CMD_ACTIVE_MS = 1000;       // ... i.e. for this long after a `cmd` write; otherwise all of them
@@ -126,7 +127,10 @@ static bool appWorks(const String &line) {
 const uint32_t PAIR_WINDOW_MS = 3 * 60 * 1000;
 static uint32_t pairOpened, pairWindowMs = PAIR_WINDOW_MS;
 static bool pairWindowOpen, pairForUi;  // pairForUi: opened from the screen; the new phone takes a user slot
-static NimBLEAddress known[8];  // bonds at boot plus those made in the window
+static int pairKind;  // 0 either (legacy), 1 phone only, 2 computer only
+static int pairOutcome = BLE_PAIR_NONE;   // BlePairOutcome, see ble_link.h
+static int pairOutcomeKind = 0;           // kind of the latest window, kept after it closes
+static NimBLEAddress known[24];  // bonds at boot plus those made in the window (= bond store cap)
 static int knownCount;
 
 static bool isKnown(const NimBLEAddress &a) {
@@ -172,7 +176,7 @@ static int slotFor(int h) {
 // so it held a slot for good, the CLI could not link and the iPhone's app was refused (#199). Kept in NVS, so after a
 // reboot the phone is the target before its app opens. With none recorded yet (a board updated from an older build),
 // any bonded central may be the target, as before; the phone's first app link records it.
-static NimBLEAddress phones[8];
+static NimBLEAddress phones[24];
 static int phoneCount;
 
 static bool isPhone(const NimBLEAddress &a) {
@@ -182,7 +186,7 @@ static bool isPhone(const NimBLEAddress &a) {
 }
 
 static void savePhones() {
-  ble_addr_t raw[8];
+  ble_addr_t raw[24];
   for (int i = 0; i < phoneCount; i++) raw[i] = *phones[i].getBase();
   Preferences p;
   p.begin("blephone", false);
@@ -192,58 +196,210 @@ static void savePhones() {
 }
 
 static void loadPhones() {
-  ble_addr_t raw[8];
+  ble_addr_t raw[24];
   Preferences p;
   p.begin("blephone", true);
   size_t n = p.getBytesLength("a") / sizeof *raw;
-  if (n > 8 || p.getBytes("a", raw, n * sizeof *raw) != n * sizeof *raw) n = 0;
+  if (n > 24 || p.getBytes("a", raw, n * sizeof *raw) != n * sizeof *raw) n = 0;
   p.end();
   for (phoneCount = 0; phoneCount < int(n); phoneCount++) phones[phoneCount] = NimBLEAddress(raw[phoneCount]);
 }
 
-// User phone slots for the onboard screen: 4 stable slots over the bonded phones, plus the desired HID
-// target. Persisted in NVS ("uislots"); addresses only, never logged. Only the desired phone is trusted
-// (ble_hid_trusted), so a previously bonded phone nearby cannot steal input after a switch.
-static NimBLEAddress uiSlots[4], desiredPhone;
-static bool uiSlotUsed[4], desiredSet;
+// User phone slots for the onboard screen: a dynamic list over the bonded phones (no fixed
+// count; the NimBLE bond store, 24, is the ceiling), plus the desired HID target. Persisted
+// in NVS ("uislots" s2/names2; the old 4-slot s/names are migrated once and left for rollback);
+// addresses only, never logged. Only the desired phone is trusted (ble_hid_trusted), so a
+// previously bonded phone nearby cannot steal input after a switch. A slot not connected for
+// 180 days expires (bond deleted) so the store cannot fill with forgotten phones.
+const int kMaxUiSlots = 24;
+const uint32_t kSlotExpireSec = 180u * 24 * 3600;
+static NimBLEAddress uiSlots[kMaxUiSlots], desiredPhone;
+static int uiSlotCount;
+static bool desiredSet;
+// The phone's own name (its GAP Device Name, read over the bonded link), so the
+// slot page can tell phones apart. Persisted beside the slots ("names2" key).
+static char uiSlotNames[kMaxUiSlots][24];
+static uint32_t uiSlotSeen[kMaxUiSlots];  // last encrypted connect, epoch s; 0 = clock unknown then
 
-struct UiSlotsNvs { ble_addr_t addr[4]; uint8_t used[4]; ble_addr_t desired; uint8_t desiredSet; };
+// Wall clock: SNTP once Wi-Fi STA has an IP (netcfg). Before/without it, estimate from the
+// last known epoch plus cumulative powered-on time (persisted hourly), so expiry still works
+// on a board that rarely sees the internet; a board that never had either never expires a
+// slot (seen=0) until the clock first becomes known, which stamps them all then.
+static uint32_t clockEpoch, clockCum;  // epoch at cumulative-uptime clockCum
+static uint32_t cumUptimeSec() {
+  static uint32_t base, bootAt;  // loaded once, then millis() delta (wraps at 49 days: delta math)
+  if (!bootAt) { bootAt = millis() | 1; base = clockCum; }
+  return base + (millis() - (bootAt & ~1u)) / 1000;
+}
+static uint32_t estNow() {
+  time_t t = time(nullptr);
+  if (t > 1704067200) return uint32_t(t);  // after 2024-01-01: SNTP has spoken
+  if (clockEpoch) return clockEpoch + (cumUptimeSec() - clockCum);
+  return 0;
+}
+struct UiSlotsNvs2 { ble_addr_t addr[kMaxUiSlots]; uint32_t seen[kMaxUiSlots];
+                     uint8_t count; ble_addr_t desired; uint8_t desiredSet; };
 static void saveUiSlots() {
-  UiSlotsNvs v{};
-  for (int i = 0; i < 4; i++) { v.addr[i] = *uiSlots[i].getBase(); v.used[i] = uiSlotUsed[i]; }
+  UiSlotsNvs2 v{};
+  v.count = uiSlotCount;
+  for (int i = 0; i < uiSlotCount; i++) { v.addr[i] = *uiSlots[i].getBase(); v.seen[i] = uiSlotSeen[i]; }
   v.desired = *desiredPhone.getBase();
   v.desiredSet = desiredSet;
   Preferences p;
   p.begin("uislots", false);
-  p.putBytes("s", &v, sizeof v);
+  size_t w = p.putBytes("s2", &v, sizeof v) + p.putBytes("names2", uiSlotNames, sizeof uiSlotNames);
+  p.end();
+  if (w != sizeof v + sizeof uiSlotNames) board_log("ble: slot NVS save failed (%u bytes)", (unsigned)w);
+}
+static void saveClock() {
+  uint32_t v[2] = {clockEpoch, clockCum};
+  Preferences p;
+  p.begin("uislots", false);
+  if (p.putBytes("clock", v, sizeof v) != sizeof v) board_log("ble: clock NVS save failed");
   p.end();
 }
 static void loadUiSlots() {
-  UiSlotsNvs v{};
   Preferences p;
   p.begin("uislots", true);
-  bool ok = p.getBytes("s", &v, sizeof v) == sizeof v;
+  uint32_t clk[2] = {0, 0};
+  if (p.getBytes("clock", clk, sizeof clk) == sizeof clk) { clockEpoch = clk[0]; clockCum = clk[1]; }
+  UiSlotsNvs2 v{};
+  if (p.getBytes("s2", &v, sizeof v) == sizeof v) {
+    uiSlotCount = v.count <= kMaxUiSlots ? v.count : 0;
+    for (int i = 0; i < uiSlotCount; i++) { uiSlots[i] = NimBLEAddress(v.addr[i]); uiSlotSeen[i] = v.seen[i]; }
+    desiredPhone = NimBLEAddress(v.desired);
+    desiredSet = v.desiredSet == 1;
+    if (p.getBytes("names2", uiSlotNames, sizeof uiSlotNames) != sizeof uiSlotNames)
+      memset(uiSlotNames, 0, sizeof uiSlotNames);
+  } else {  // migrate the old fixed 4-slot record
+    struct Old { ble_addr_t addr[4]; uint8_t used[4]; ble_addr_t desired; uint8_t desiredSet; } o{};
+    char names[4][24] = {};
+    if (p.getBytes("s", &o, sizeof o) == sizeof o) {
+      p.getBytes("names", names, sizeof names);
+      for (int i = 0; i < 4; i++)
+        if (o.used[i]) {
+          uiSlots[uiSlotCount] = NimBLEAddress(o.addr[i]);
+          memcpy(uiSlotNames[uiSlotCount], names[i], 24);
+          uiSlotCount++;
+        }
+      desiredPhone = NimBLEAddress(o.desired);
+      desiredSet = o.desiredSet == 1;
+    }
+  }
+  for (auto &n : uiSlotNames) n[sizeof n - 1] = 0;
   p.end();
-  if (!ok) return;
-  for (int i = 0; i < 4; i++) { uiSlots[i] = NimBLEAddress(v.addr[i]); uiSlotUsed[i] = v.used[i]; }
-  desiredPhone = NimBLEAddress(v.desired);
-  desiredSet = v.desiredSet;
 }
 static int uiSlotOf(const NimBLEAddress &a) {
-  for (int i = 0; i < 4; i++)
-    if (uiSlotUsed[i] && uiSlots[i] == a) return i;
+  for (int i = 0; i < uiSlotCount; i++)
+    if (uiSlots[i] == a) return i;
   return -1;
+}
+static void stampSlot(int i) {  // connected just now (encrypted); save at most once an hour per slot
+  uint32_t now = estNow();
+  if (i < 0 || !now || (uiSlotSeen[i] && now - uiSlotSeen[i] < 3600)) return;
+  uiSlotSeen[i] = now;
+  saveUiSlots();
 }
 static int assignUiSlot(const NimBLEAddress &a) {
   int i = uiSlotOf(a);
   if (i >= 0) return i;
-  for (i = 0; i < 4; i++)
-    if (!uiSlotUsed[i]) { uiSlots[i] = a; uiSlotUsed[i] = true; saveUiSlots(); return i; }
-  return -1;  // slots full: the bond still works, it just has no screen slot until one is cleared
+  if (uiSlotCount >= kMaxUiSlots) return -1;  // bond store full: expiry/clearing frees room
+  i = uiSlotCount++;
+  uiSlots[i] = a;
+  uiSlotNames[i][0] = 0;
+  uiSlotSeen[i] = estNow();
+  saveUiSlots();
+  return i;
 }
 static void syncUiSlots() {  // known phones (e.g. bonded before this firmware) get slots in order
   for (int i = 0; i < phoneCount; i++) assignUiSlot(phones[i]);
   if (!desiredSet && phoneCount) { desiredPhone = phones[phoneCount - 1]; desiredSet = true; saveUiSlots(); }
+}
+static void removeUiSlotAt(int i);  // below, with the other slot actions
+// Hourly (and once the clock first lands): refresh the persisted clock, stamp slots that
+// predate it, and expire slots idle for 180 days. Driven from ble_ui_slots (500 ms cadence).
+static void slotClockTick() {
+  static uint32_t lastTick;
+  static bool ticked;
+  if (ticked && millis() - lastTick < 60000) return;  // first call = boot cleanup
+  ticked = true;
+  lastTick = millis();
+  uint32_t now = estNow();
+  if (!now) return;
+  bool dirty = false;
+  for (int i = 0; i < uiSlotCount; i++)
+    if (!uiSlotSeen[i]) { uiSlotSeen[i] = now; dirty = true; }  // clock just learned: start counting
+  if (dirty) saveUiSlots();
+  // Persist at most hourly (first save after boot/clock-landing aside):
+  // SNTP vs estimate drifting by a second must not write NVS every tick.
+  static uint32_t lastClockSaveMs;
+  static bool clockSaved;
+  if ((now != clockEpoch + (cumUptimeSec() - clockCum) || cumUptimeSec() - clockCum >= 3600) &&
+      (!clockSaved || millis() - lastClockSaveMs >= 3600000)) {
+    clockEpoch = now;
+    clockCum = cumUptimeSec();
+    saveClock();
+    clockSaved = true;
+    lastClockSaveMs = millis();
+  }
+  for (int i = uiSlotCount - 1; i >= 0; i--) {
+    if (!uiSlotSeen[i] || now - uiSlotSeen[i] <= kSlotExpireSec) continue;
+    bool linked = false;
+    for (int j = 0; j < MAX_PEERS && !linked; j++) {
+      ble_gap_conn_desc d;
+      linked = peers[j] >= 0 && ble_gap_conn_find(peers[j], &d) == 0 &&
+               NimBLEAddress(d.peer_id_addr) == uiSlots[i];
+    }
+    if (linked) { stampSlot(i); continue; }
+    board_log("ble: slot %d idle over 180 days, expiring", i + 1);
+    removeUiSlotAt(i);
+  }
+}
+// Read the phone's GAP Device Name (0x2A00) over its bonded link: iOS answers
+// with the name set in Settings (e.g. "<user>的iPhone"), sometimes just
+// "iPhone". Best effort only; the slot page falls back to an address suffix.
+static NimBLEAddress nameFetchAddr[kMaxUiSlots];
+static int nameReadCb(uint16_t, const ble_gatt_error *err, ble_gatt_attr *attr, void *arg) {
+  int slot = int(reinterpret_cast<intptr_t>(arg)) - 1;
+  if (slot < 0 || slot >= uiSlotCount || !err || err->status != 0 || !attr || !attr->om) return 0;
+  if (uiSlots[slot] != nameFetchAddr[slot]) return 0;  // slot reused meanwhile
+  char buf[64];
+  size_t n = 0;
+  for (os_mbuf *om = attr->om; om && n < sizeof buf - 1; om = SLIST_NEXT(om, om_next)) {
+    size_t take = om->om_len;
+    if (take > sizeof buf - 1 - n) take = sizeof buf - 1 - n;
+    memcpy(buf + n, om->om_data, take);
+    n += take;
+  }
+  buf[n] = 0;
+  // Keep printable ASCII + UTF-8, drop controls; cap at a char boundary.
+  char clean[24];
+  size_t m = 0;
+  for (size_t i = 0; i < n;) {
+    uint8_t c = buf[i];
+    size_t len = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
+    if (i + len > n) break;
+    if ((len == 1 && (c < 0x20 || c == 0x7F)) || m + len >= sizeof clean) { i += len; continue; }
+    memcpy(clean + m, buf + i, len);
+    m += len;
+    i += len;
+  }
+  while (m && clean[m - 1] == ' ') m--;
+  clean[m] = 0;
+  if (m && strcmp(clean, uiSlotNames[slot]) != 0) {
+    strcpy(uiSlotNames[slot], clean);
+    saveUiSlots();
+    board_log("ble: slot %d name updated (%u bytes)", slot + 1, unsigned(m));
+  }
+  return 0;
+}
+static void fetchPeerName(int handle, const NimBLEAddress &a) {
+  int slot = uiSlotOf(a);
+  if (slot < 0 || handle < 0) return;
+  nameFetchAddr[slot] = a;
+  static const ble_uuid16_t kDeviceName = BLE_UUID16_INIT(0x2A00);
+  ble_gattc_read_by_uuid(handle, 1, 0xFFFF, &kDeviceName.u, nameReadCb,
+                         reinterpret_cast<void *>(intptr_t(slot + 1)));
 }
 static bool peerAddr(int h, NimBLEAddress &out) {
   ble_gap_conn_desc d;
@@ -251,6 +407,15 @@ static bool peerAddr(int h, NimBLEAddress &out) {
   out = NimBLEAddress(d.peer_id_addr);
   return true;
 }
+// A bonded phone the screen has switched away from. It must not hold a link,
+// count as a job, or reclaim HID: iOS auto-reconnects HID devices on its own,
+// and while the old phone held its link (app subscriptions restored), wanted
+// advertising stayed on the CLI identity, so the chosen phone never saw the
+// board's HID name and could not connect (2026-12-26 switch bug).
+static bool switchedAway(const NimBLEAddress &a) {
+  return desiredSet && a != desiredPhone && (uiSlotOf(a) >= 0 || isPhone(a));
+}
+static uint32_t switchAdvUntil;  // after a screen switch, advertise the app identity for a while
 // Drop every connected phone peer except `keep` (an empty keep drops them all). CLI peers are untouched.
 static void dropPhonePeersExcept(const NimBLEAddress *keep) {
   for (int i = 0; i < MAX_PEERS; i++) {
@@ -280,10 +445,12 @@ static void notePhone(int slot) {
   if (h < 0 || !(subscribed[slot][CH_REPLY] || subscribed[slot][CH_STATUS]) || ble_gap_conn_find(h, &d) != 0 ||
       d.our_ota_addr.type != BLE_ADDR_PUBLIC || !d.sec_state.bonded || !d.sec_state.encrypted) return;
   NimBLEAddress a(d.peer_id_addr);
+  if (switchedAway(a)) { server->disconnect(h); return; }  // old phone's app cannot retake the board
   assignUiSlot(a);
+  fetchPeerName(h, a);
   if (!desiredSet) { desiredPhone = a; desiredSet = true; saveUiSlots(); }
   if (isPhone(a)) return;
-  if (phoneCount == 8) memmove(phones, phones + 1, --phoneCount * sizeof *phones);  // the oldest goes
+  if (phoneCount == 24) memmove(phones, phones + 1, --phoneCount * sizeof *phones);  // the oldest goes
   phones[phoneCount++] = a;
   savePhones();
   board_log("ble: conn %d: the app's phone (%d known), the keyboard target from now on", h, phoneCount);
@@ -336,23 +503,46 @@ static void logConn(const char *what, NimBLEConnInfo &ci) {
           ci.isEncrypted() ? (ci.isBonded() ? "encrypted+bonded" : "encrypted") : "plain");
 }
 
-// 15 ms interval, no latency, 4 s supervision; reliable 1M PHY; DLE 251.
+// 15 ms interval, no latency, 10 s supervision; reliable 1M PHY; DLE 251.
+// Supervision was 4 s: with Wi-Fi/AirPlay and the phone's HID link sharing
+// one radio, a few seconds of starved connection events dropped the CLI
+// session and every reconnect cost ~8 s. 10 s rides out the stall instead.
 static void tuneLink(uint16_t h) {
   // Keep the connection on 1M: forcing 2M makes weak links repeatedly time out.
   server->setDataLen(h, 251);
-  server->updateConnParams(h, 12, 12, 0, 400);
+  server->updateConnParams(h, 12, 12, 0, 1000);
 }
 
 class ServerCb : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer *s, NimBLEConnInfo &ci) override {
     int i = slotFor(ci.getConnHandle());
     if (i < 0) { s->disconnect(ci.getConnHandle()); return; }
+#ifdef HID_TRANSPORT_BLE
+    // Screen pairing window: a bonded phone auto-reconnecting would retake the
+    // link (and flip advertising to the CLI identity), so the new phone never
+    // sees the board's name. Turn known phones away until the window ends;
+    // desiredPhone is untouched, so cancelling/timing out lets it back in.
+    if (pairForUi && pairKind == 1 && ble_pair_window_open() && !viaCli(ci.getConnHandle()) && isKnown(ci.getIdAddress())) {
+      BLE_LOG("conn %u: known phone turned away during screen pairing\n", ci.getConnHandle());
+      s->disconnect(ci.getConnHandle());
+      return;
+    }
+    // Switched away on screen: turn the old phone away at connect, every time,
+    // or iOS auto-reconnect lets it retake a peer slot and hide the app
+    // identity from the chosen phone. The CLI identity is exempt.
+    if (!viaCli(ci.getConnHandle()) && switchedAway(ci.getIdAddress())) {
+      board_log("ble: conn %u: phone switched away on screen, turned away", ci.getConnHandle());
+      s->disconnect(ci.getConnHandle());
+      return;
+    }
+#endif
     connAt[i] = millis();
     logConn("connect", ci);
     tuneLink(ci.getConnHandle());
     advertise();  // advertising stopped with this link; go on as the other side, while there is room
   }
   void onDisconnect(NimBLEServer *s, NimBLEConnInfo &ci, int reason) override {
+    bool cli = viaCli(ci.getConnHandle());
     int i = slotOf(ci.getConnHandle());
     if (i >= 0) {
 #ifdef HID_TRANSPORT_BLE
@@ -369,10 +559,20 @@ class ServerCb : public NimBLEServerCallbacks {
 #endif
     }
     BLE_LOG("disconnect conn %u, reason 0x%x\n", ci.getConnHandle(), reason);
+    // In the board log too (BLE_LOG is compiled out): 0x08 supervision
+    // timeout vs 0x13 peer terminated vs 0x16 we terminated tells apart
+    // radio stalls, the computer leaving, and our own drops.
+    board_log("ble: disconnect conn %u reason 0x%x%s", ci.getConnHandle(), reason,
+              cli ? " (cli)" : " (app)");
     advertise();
   }
-  void onMTUChange(uint16_t mtu, NimBLEConnInfo &ci) override { BLE_LOG("conn %u: mtu %u\n", ci.getConnHandle(), mtu); }
-  void onConnParamsUpdate(NimBLEConnInfo &ci) override { logConn("params", ci); }
+  void onMTUChange(uint16_t mtu, NimBLEConnInfo &ci) override { board_log("ble: conn %u mtu %u", ci.getConnHandle(), mtu); }
+  void onConnParamsUpdate(NimBLEConnInfo &ci) override {
+    logConn("params", ci);
+    board_log("ble: conn %u params itvl %.2fms lat %u timeout %ums%s", ci.getConnHandle(),
+              ci.getConnInterval() * 1.25f, ci.getConnLatency(), ci.getConnTimeout() * 10u,
+              viaCli(ci.getConnHandle()) ? " (cli)" : " (app)");
+  }
   void onPhyUpdate(NimBLEConnInfo &ci, uint8_t tx, uint8_t rx) override {
     BLE_LOG("conn %u: phy tx %uM rx %uM\n", ci.getConnHandle(), tx, rx);
   }
@@ -381,7 +581,7 @@ class ServerCb : public NimBLEServerCallbacks {
     if (!ci.isEncrypted()) return;
     NimBLEAddress a = ci.getIdAddress();
     if (!isKnown(a)) {
-      if (!ble_pair_window_open() || knownCount >= 8) {
+      if (!ble_pair_window_open() || pairKind == 2 || knownCount >= 24) {
         BLE_LOG("conn %u: new phone outside the pairing window, refused\n", ci.getConnHandle());
         NimBLEDevice::deleteBond(a);
         server->disconnect(ci.getConnHandle());
@@ -389,7 +589,7 @@ class ServerCb : public NimBLEServerCallbacks {
       }
       known[knownCount++] = a;
 #ifdef HID_TRANSPORT_BLE
-      if (pairForUi) {
+      if (pairForUi && pairKind == 1) {
         // Paired from the screen: it takes a slot and becomes the target now; the old phone is
         // released and dropped so it cannot hold the HID session. One new phone per window.
         assignUiSlot(a);
@@ -402,7 +602,7 @@ class ServerCb : public NimBLEServerCallbacks {
       }
 #endif
 #ifdef LCKFB_SZPI
-      ble_pair_close();  // one new bond per screen-opened window; bonded phones still reconnect
+      ble_pair_close_with(BLE_PAIR_PAIRED);  // one new bond per screen-opened window; bonded phones still reconnect
 #endif
     }
 #ifdef HID_DUAL
@@ -415,10 +615,18 @@ class ServerCb : public NimBLEServerCallbacks {
     }
 #endif
 #ifdef HID_TRANSPORT_BLE
+    // Identity may only resolve after encryption: a switched-away phone that
+    // slipped past onConnect goes now, before it can be trusted or claim HID.
+    if (!viaCli(ci.getConnHandle()) && switchedAway(a)) {
+      board_log("ble: conn %u: phone switched away on screen, dropped after auth", ci.getConnHandle());
+      server->disconnect(ci.getConnHandle());
+      return;
+    }
     // A restored subscription can arrive before encryption. Bind the trusted phone only after both.
     int slot = hid_ble() ? slotFor(ci.getConnHandle()) : -1;
     if (slot >= 0) {
       trustedPhone[slot] = ci.getConnHandle();
+      if (!viaCli(ci.getConnHandle()) && uiSlotOf(a) >= 0) { stampSlot(uiSlotOf(a)); fetchPeerName(ci.getConnHandle(), a); }
       notePhone(slot);
       ble_hid_claim(ci.getConnHandle(), hidSubscribed[slot]);
     }
@@ -434,9 +642,12 @@ class CharCb : public NimBLECharacteristicCallbacks {
       // answers from this task, outside the reply queue, so it holds video off itself; a starved HELLO dropped the
       // link after 15 s (2026-11-30).
       lastCmdMs = millis();
+      board_log("dbg: write conn%u type0x%02x len%u pend%d", ci.getConnHandle(),
+                raw.length() ? raw.data()[0] : 0, (unsigned)raw.length(), (int)ctrlPending);
       ctrlPending++;
       cli_on_frame(slotFor(ci.getConnHandle()), raw.data(), raw.length());
       ctrlPending--;
+      board_log("dbg: write done pend%d", (int)ctrlPending);
       return;
     }
     String v(raw.c_str(), raw.length());
@@ -469,6 +680,7 @@ class CharCb : public NimBLECharacteristicCallbacks {
   void onSubscribe(NimBLECharacteristic *c, NimBLEConnInfo &ci, uint16_t sub) override {
     int i = indexOf(c), p = sub & 1 ? slotFor(ci.getConnHandle()) : slotOf(ci.getConnHandle());
     if (i >= 0 && p >= 0) subscribed[p][i] = sub & 1;
+    if (i == CH_CLI && p >= 0 && (sub & 1)) ble_cli_request_mtu(p);
 #ifdef HID_TRANSPORT_BLE
     if (hid_ble() && p >= 0 && (sub & 1) && (i == CH_REPLY || i == CH_STATUS)) notePhone(p);
 #endif
@@ -558,11 +770,15 @@ static bool notifyOne(int slot, int ch, const uint8_t *p, size_t n, uint32_t sta
   for (;;) {
     int h = peers[slot];
     // CLI frames are sealed (cli_link.cpp) and go to the CLI's own plain link; everything else needs encryption
-    if (h < 0 || !subscribed[slot][ch]) return false;
+    if (h < 0 || !subscribed[slot][ch]) {
+      if (ch == CH_CLI) board_log("dbg: notify cli no peer/sub slot%d h%d sub%d", slot, h, subscribed[slot][ch]);
+      return false;
+    }
     if (ch != CH_CLI && !appLink(h)) return false;
     if (!(video && (ctrlPending > 0 || !ctrlRoom(n))) && os_msys_num_free() >= need) {
       os_mbuf *om = ble_hs_mbuf_from_flat(p, n);
       int rc = om ? ble_gatts_notify_custom(h, chars[ch]->getHandle(), om) : BLE_HS_ENOMEM;  // om consumed
+      if (ch == CH_CLI) board_log("dbg: notify cli rc%d free%d need%d pend%d", rc, os_msys_num_free(), need, (int)ctrlPending);
       if (rc == 0) {
         uint32_t waited = millis() - start;
         if (waited) {
@@ -608,6 +824,8 @@ static PeerLink peerLink(int i) {
   bool job = cli_known(i) ||
              (encrypted(h) && (subscribed[i][CH_REPLY] || subscribed[i][CH_STATUS] || subscribed[i][CH_VIDEO]));
 #ifdef HID_TRANSPORT_BLE
+  NimBLEAddress pa;
+  if (job && !viaCli(h) && peerAddr(h, pa) && switchedAway(pa)) job = false;  // old phone's app must not hide the app identity
   job = job || (hid_ble() && BleHidTarget::peer(ble_hid_session()) == h && ble_hid_trusted(h));  // a phone's keyboard
 #endif
   bool fresh = millis() - connAt[i] <= PLAIN_GRACE_MS || (!encrypted(h) && ble_pair_window_open());
@@ -619,6 +837,10 @@ static PeerLink peerLink(int i) {
 static void dropIdleLinks() {
   for (int i = 0; i < MAX_PEERS; i++) {
     int h = peers[i];
+#ifdef HID_TRANSPORT_BLE
+    NimBLEAddress pa;  // switched away: no grace, it frees the slot for the chosen phone now
+    if (h >= 0 && !viaCli(h) && peerAddr(h, pa) && switchedAway(pa)) { server->disconnect(h); continue; }
+#endif
     if (!ble_slot_idle(peerLink(i))) continue;
     board_log("ble: conn %d: %s link with no job for %lu s (not the app, the phone's keyboard or a CLI), dropped", h,
               encrypted(h) ? "encrypted" : "plain", (unsigned long)(PLAIN_GRACE_MS / 1000));
@@ -633,8 +855,13 @@ unsigned ble_tx_stack_left() { return txHandle ? (unsigned)uxTaskGetStackHighWat
 static void txTask(void *) {
   static Text t;
   for (;;) {
-    if (xQueueReceive(replyQueue, &t, pdMS_TO_TICKS(20)) == pdTRUE) {
+    // Replies first, all of them: a status push must never queue ahead of a
+    // command reply (they share the CLI frame counter, so send order here is
+    // wire order). Status is latest-wins and goes out after the replies.
+    for (int drained = 0; drained < 8; drained++) {
+      if (xQueueReceive(replyQueue, &t, drained ? 0 : pdMS_TO_TICKS(20)) != pdTRUE) break;
       uint32_t picked = millis();
+      board_log("dbg: tx pick dest%c len%u pend%d", t.dest, t.len, (int)ctrlPending);
       if (t.dest == FROM_CLI) cli_send_ctrl('r', t.s, t.len, REPLY_TIMEOUT_MS);
       else sendText(CH_REPLY, t, REPLY_TIMEOUT_MS);
       ctrlPending--;
@@ -650,20 +877,25 @@ static void txTask(void *) {
     if (due) t = statusText;
     statusDirty = false;
     xSemaphoreGive(statusLock);
-    if (due) {
-      sendText(CH_STATUS, t, STATUS_TIMEOUT_MS);
-      ctrlPending--;
-    }
-    if (cliDue) {
+    if (cliDue) {  // the computer's status before the phone app's heartbeat
       xSemaphoreTake(statusLock, portMAX_DELAY);
       String sending(std::move(cliStatus));
       cliStatusDirty = false;
       xSemaphoreGive(statusLock);
+      uint32_t t0 = millis();
       cli_send_ctrl('s', sending.c_str(), sending.length(), STATUS_TIMEOUT_MS);
       ctrlPending--;
+      if (millis() - t0 > 500) board_log("ble: cli status send took %lu ms", (unsigned long)(millis() - t0));
     }
-    dropIdleLinks();
-    advertise();  // with nobody connected, the identities take turns
+    if (due) {
+      sendText(CH_STATUS, t, STATUS_TIMEOUT_MS);
+      ctrlPending--;
+    }
+    // Advertising and idle-link housekeeping live in advTask, never here:
+    // an identity flip (adv stop/setOwnAddrType/start) can block inside
+    // NimBLE, and while txTask sat in it replies and the 1 Hz status both
+    // stopped — the CLI session looked dead within seconds of connecting
+    // (2026-12-27). txTask only sends.
   }
 }
 
@@ -682,16 +914,71 @@ static AdvId advNow = ADV_NONE;
 static AdvId wantedAdv() {
   PeerLink p[MAX_PEERS];
   for (int i = 0; i < MAX_PEERS; i++) p[i] = peerLink(i);
+#ifdef HID_TRANSPORT_BLE
+  // Screen pairing windows are split by kind so phone and computer pairing
+  // never hide each other: phone window advertises only the app identity
+  // ("ESP32 Agent XXXX" + HID, old phone already dropped, known phones
+  // turned away); computer window advertises only the CLI identity
+  // ("CLI ESP32 Agent XXXX" + CLI service) and never drops the phone.
+  // Once the pairing side is connected, advertise the other identity so the
+  // already-paired side can still (re)connect during the countdown.
+  // Legacy windows (kind 0: boot/StopWatch) and just-switched keep cycling.
+  if (pairForUi && ble_pair_window_open() && pairKind != 0) {
+    bool app = false, cli = false;
+    int up = 0;
+    for (int i = 0; i < MAX_PEERS; i++) {
+      if (!p[i].up) continue;
+      up++;
+      if (p[i].cli) cli = true;
+      else if (p[i].job) app = true;
+    }
+    if (up >= MAX_PEERS) return ADV_NONE;
+    if (pairKind == 1) return app ? ADV_CLI : ADV_APP;
+    return cli ? ADV_APP : ADV_CLI;
+  }
+  if ((pairForUi && ble_pair_window_open()) ||
+      (switchAdvUntil && int32_t(millis() - switchAdvUntil) < 0)) {
+    int up = 0;
+    bool app = false, cli = false;
+    for (int i = 0; i < MAX_PEERS; i++) {
+      if (!p[i].up) continue;
+      up++;
+      if (p[i].cli) cli = true;
+      else if (p[i].job) app = true;
+    }
+    if (up >= MAX_PEERS || (app && cli)) return ADV_NONE;
+    if (app) return ADV_CLI;
+    if (cli) return ADV_APP;
+    return millis() % ADV_CYCLE_MS < ADV_CLI_MS ? ADV_CLI : ADV_APP;
+  }
+#endif
   return ble_wanted_adv(p, MAX_PEERS, millis() % ADV_CYCLE_MS < ADV_CLI_MS);
 }
 
-// Brings advertising to the identity wanted now; a connection ends it, so this also restarts it.
+// advertise() is only a request now: it wakes advTask, which does the real
+// NimBLE work. Callers (BLE callbacks, UI, pairing flows) never block on an
+// identity flip, and txTask never touches advertising at all.
+static TaskHandle_t advHandle;
 static void advertise() {
-  xSemaphoreTake(advLock, portMAX_DELAY);
+  if (advHandle) xTaskNotifyGive(advHandle);
+}
+
+// Brings advertising to the identity wanted now; a connection ends it, so this also restarts it.
+// Runs only in advTask. Identity unchanged + already advertising = no NimBLE calls at all.
+static void advertiseNow() {
+  if (!advLock) return;  // before BLE init (pairing closed early)
+  if (xSemaphoreTake(advLock, pdMS_TO_TICKS(50)) != pdTRUE) {
+    static uint32_t advSkips;
+    if (++advSkips % 20 == 1) board_log("ble: advertise lock busy, skipped (%lu)", (unsigned long)advSkips);
+    return;
+  }
+  uint32_t t0 = millis();
   AdvId want = wantedAdv();
   NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
   bool active = adv->isAdvertising();
+  if (want == ADV_NONE && !active) { advNow = ADV_NONE; xSemaphoreGive(advLock); return; }
   if (!active || want != advNow) {
+    board_log("dbg: adv flip %d->%d active%d", (int)advNow, (int)want, active);
     if (active) adv->stop();
     advNow = ADV_NONE;
     if (want != ADV_NONE && NimBLEDevice::setOwnAddrType(want == ADV_CLI ? BLE_OWN_ADDR_RANDOM : BLE_OWN_ADDR_PUBLIC) &&
@@ -701,8 +988,24 @@ static void advertise() {
 #endif
         adv->start())
       advNow = want;
+    uint32_t dt = millis() - t0;
+    board_log("dbg: adv flip done now%d %lums", (int)advNow, (unsigned long)dt);
+    if (dt > 200) board_log("ble: advertise flip to %d took %lu ms", (int)want, (unsigned long)dt);
   }
   xSemaphoreGive(advLock);
+}
+
+// Low-priority housekeeping: advertising identity (cycling when nobody is
+// connected, the other identity while one link is up) and dropping idle
+// links. Wakes on request, otherwise every 100 ms so the 250 ms CLI window
+// in each 1 s cycle is not missed. If a NimBLE call blocks here, only
+// advertising waits — replies and status keep flowing from txTask.
+static void advTask(void *) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+    advertiseNow();
+    dropIdleLinks();
+  }
 }
 
 static void setUpAdvertising(const std::string &name) {
@@ -763,7 +1066,7 @@ void ble_begin(const String &name) {
   NimBLEDevice::setSecurityRespKey(BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID);
   NimBLEDevice::setCustomGapHandler(onGap);
 
-  for (int i = 0; i < NimBLEDevice::getNumBonds() && knownCount < 8; i++) known[knownCount++] = NimBLEDevice::getBondedAddress(i);
+  for (int i = 0; i < NimBLEDevice::getNumBonds() && knownCount < 24; i++) known[knownCount++] = NimBLEDevice::getBondedAddress(i);
   pairOpened = millis();
 #ifdef LCKFB_SZPI
   pairWindowOpen = false;  // screen build: pairing opens on demand from the screen, not at boot
@@ -809,6 +1112,8 @@ void ble_begin(const String &name) {
   // 3072 overflowed (0.2.14 crash: board_log's two line buffers + vsnprintf + NimBLE's printf, under heap poisoning
   // the next malloc found the trampled block). `txs` in the CLI status shows what is left.
   xTaskCreatePinnedToCore(txTask, "ble_tx", 6144, NULL, 3, &txHandle, 1);
+  xTaskCreatePinnedToCore(advTask, "ble_adv", 4096, NULL, 1, &advHandle, 1);
+  advertise();  // first identity up right away, in advTask
   ctrlMax = ble_hs_hci_avail_pkts;
   board_log("ble: %s, msys %d x %d (%d free), acl rx %d, controller acl tx %u, mtu %d, coc %d x %d\n",
                 NimBLEDevice::getVersion(), os_msys_count(), MYNEWT_VAL(MSYS_1_BLOCK_SIZE), os_msys_num_free(),
@@ -838,7 +1143,17 @@ void ble_push_cmd(char origin, const char *line, size_t n) {
   cmd.recv = millis();
   memcpy(cmd.line, line, n < sizeof(cmd.line) - 1 ? n : sizeof(cmd.line) - 1);
   lastCmdMs = millis();
-  xQueueSend(cmdQueue, &cmd, 0);  // full queue: the sender times out and retries
+  board_log("dbg: push cmd %c %.24s q%u", origin, cmd.line, (unsigned)uxQueueMessagesWaiting(cmdQueue));
+  if (xQueueSend(cmdQueue, &cmd, 0) == pdTRUE) return;
+  // Queue full: answer busy at once instead of silently dropping the command
+  // and leaving the sender to time out. The reply carries the command's id
+  // ("<id> <command>"), so the sender can tell exactly which one was refused.
+  char id[20];
+  size_t idLen = 0;
+  while (idLen < n && idLen < sizeof(id) - 1 && line[idLen] != ' ') { id[idLen] = line[idLen]; idLen++; }
+  id[idLen] = 0;
+  board_log("ble: command queue full, busy reply to %s", idLen ? id : "?");
+  if (idLen) ble_reply(String(id) + " err busy: command queue full", origin);
 }
 
 static uint32_t replyRecv, replyQueued, replyRan;  // set by the loop for the reply it is about to queue
@@ -858,6 +1173,7 @@ bool ble_pop_cmd(String &line, char &origin, uint32_t wait_ms, uint32_t *recv) {
   origin = cmd.origin;
   if (recv) *recv = cmd.recv;
   line = cmd.line;
+  board_log("dbg: pop cmd %c %.24s waited%lums", origin, cmd.line, (unsigned long)(millis() - cmd.recv));
   return true;
 }
 
@@ -871,6 +1187,8 @@ void ble_reply(const String &line, char dest) {
   t.recv = replyRecv, t.queued = replyQueued, t.ran = replyRan;
   replyRecv = replyQueued = replyRan = 0;
   ctrlPending++;
+  board_log("dbg: reply queue dest%c len%u pend%d q%u", dest, t.len, (int)ctrlPending,
+            (unsigned)uxQueueMessagesWaiting(replyQueue));
   if (xQueueSend(replyQueue, &t, pdMS_TO_TICKS(200)) != pdTRUE) {  // 8 replies stuck: the link is gone
     ctrlPending--;
     replyDrops++;
@@ -978,7 +1296,7 @@ void ble_unpair() {
   for (auto &phone : trustedPhone) phone = -1;
   phoneCount = 0;
   savePhones();
-  for (int i = 0; i < 4; i++) uiSlotUsed[i] = false;
+  uiSlotCount = 0;
   desiredSet = false;
   saveUiSlots();
 #endif
@@ -990,6 +1308,9 @@ void ble_unpair() {
   pairWindowMs = PAIR_WINDOW_MS;
   pairWindowOpen = true;
   pairForUi = false;
+  pairKind = 0;
+  pairOutcome = BLE_PAIR_OPEN;
+  pairOutcomeKind = 0;
   bool any = false;
   for (int i = 0; i < MAX_PEERS; i++)
     if (peers[i] >= 0) { server->disconnect(peers[i]); any = true; }  // onDisconnect restarts advertising
@@ -998,47 +1319,111 @@ void ble_unpair() {
 
 // Hooks for cli_link.cpp.
 bool ble_pair_window_open() {
-  if (pairWindowOpen && millis() - pairOpened >= pairWindowMs) { pairWindowOpen = false; pairForUi = false; }
+  if (pairWindowOpen && millis() - pairOpened >= pairWindowMs) {
+    // Timeout is a state transition, recorded once: the screen shows
+    // 配对超时 + retry instead of silently bouncing back to status.
+    pairWindowOpen = false; pairForUi = false;
+    pairOutcome = BLE_PAIR_TIMEOUT; pairOutcomeKind = pairKind; pairKind = 0;
+    board_log("ble: pairing window timed out kind=%d", pairOutcomeKind);
+    advertise();  // back to normal identities; the previous phone may reconnect
+  }
   return pairWindowOpen;
 }
 // A board on its own battery is rarely just powered on when a phone comes to pair (Henry 2026-11-21): open it again.
 void ble_pair_open() { ble_pair_open_window(PAIR_WINDOW_MS); }
-void ble_pair_open_window(uint32_t window_ms, bool for_ui) {
+void ble_pair_open_window(uint32_t window_ms, bool for_ui, int kind) {
   pairOpened = millis();
   pairWindowMs = window_ms ? window_ms : PAIR_WINDOW_MS;
   pairWindowOpen = true;
   pairForUi = for_ui;
-  board_log("ble: pairing window open for %lu s%s", pairWindowMs / 1000, for_ui ? " (screen)" : "");
+  pairKind = kind;
+  pairOutcome = BLE_PAIR_OPEN;
+  pairOutcomeKind = kind;
+  board_log("ble: pairing window open for %lu s%s kind=%d", pairWindowMs / 1000, for_ui ? " (screen)" : "", kind);
+#ifdef HID_TRANSPORT_BLE
+  if (for_ui && kind == 1) {
+    // Phone pairing must be discoverable: release HID input and drop the
+    // currently connected phone first (a link up on the app identity makes
+    // advertising wear the CLI identity, so the new phone cannot find the
+    // board by name), then advertise the app identity (wantedAdv). The CLI
+    // link stays. desiredPhone is left alone: cancel/timeout restores it.
+    if (hid_ble()) ble_hid_release_all();
+    for (int i = 0; i < MAX_PEERS; i++)
+      if (peers[i] >= 0 && !viaCli(peers[i])) server->disconnect(peers[i]);
+    advertise();
+  } else if (for_ui && kind == 2) {
+    advertise();  // computer pairing: CLI identity only, phone link untouched
+  }
+#endif
 }
+int ble_pair_kind() { return ble_pair_window_open() ? pairKind : 0; }
 // Yellow on the pairing page (Henry 2026-11-22): the window shuts now; bonded phones still reconnect.
-void ble_pair_close() {
+void ble_pair_close_with(BlePairOutcome outcome) {
+  if (pairWindowOpen || outcome == BLE_PAIR_PAIRED) {
+    pairOutcome = outcome;
+    pairOutcomeKind = pairKind ? pairKind : pairOutcomeKind;
+  }
   pairWindowOpen = false;
   pairForUi = false;
-  board_log("ble: pairing window closed");
+  pairKind = 0;
+  board_log("ble: pairing window closed outcome=%d kind=%d", pairOutcome, pairOutcomeKind);
+  advertise();  // back to normal identities; the previous phone may reconnect
 }
+void ble_pair_close() { ble_pair_close_with(BLE_PAIR_CANCELLED); }
+int ble_pair_outcome() { ble_pair_window_open(); return pairOutcome; }
+int ble_pair_outcome_kind() { return pairOutcomeKind; }
 uint32_t ble_pair_left_ms() { return ble_pair_window_open() ? pairWindowMs - (millis() - pairOpened) : 0; }
 
 // --- Onboard-screen phone slots ---
 #ifdef HID_TRANSPORT_BLE
-void ble_ui_slots(BleUiSlot out[4]) {
-  for (int i = 0; i < 4; i++) {
+int ble_ui_slots(BleUiSlot *out, int max) {
+  slotClockTick();  // 500 ms cadence from loop(); internally throttled to a minute
+  int n = uiSlotCount < max ? uiSlotCount : max;
+  for (int i = 0; i < n; i++) {
     out[i] = BleUiSlot{};
-    if (!uiSlotUsed[i]) continue;
     out[i].bonded = NimBLEDevice::isBonded(uiSlots[i]);
     out[i].current = desiredSet && uiSlots[i] == desiredPhone;
-    for (int j = 0; j < MAX_PEERS; j++) {
-      NimBLEAddress a;
-      if (peers[j] >= 0 && peerAddr(peers[j], a) && a == uiSlots[i]) out[i].connected = true;
-    }
+    // Real name if we have one; a bare "iPhone" (or none yet) gets the identity
+    // address suffix so two phones never read the same. Identity addr is stable
+    // per bond even though iOS rotates its over-the-air private address.
+    const uint8_t *v = uiSlots[i].getBase()->val;
+    if (uiSlotNames[i][0] && strcmp(uiSlotNames[i], "iPhone") != 0)
+      snprintf(out[i].name, sizeof out[i].name, "%s", uiSlotNames[i]);
+    else
+      snprintf(out[i].name, sizeof out[i].name, "%s-%02X%02X",
+               uiSlotNames[i][0] ? "iPhone" : "手机", v[1], v[0]);
+    // "Connected" means this slot is the desired phone AND its link is up,
+    // bonded+encrypted, and trusted as the HID target right now. Anything
+    // less (chosen but screen off / not yet linked) reads 连接中, never
+    // 已连接: no false positive from a lingering old session.
+    if (out[i].current)
+      for (int j = 0; j < MAX_PEERS; j++) {
+        ble_gap_conn_desc d;
+        if (peers[j] >= 0 && ble_gap_conn_find(peers[j], &d) == 0 &&
+            NimBLEAddress(d.peer_id_addr) == uiSlots[i] && d.sec_state.bonded &&
+            d.sec_state.encrypted && ble_hid_trusted(peers[j]))
+          out[i].connected = true;
+      }
   }
+  return uiSlotCount;
 }
 int ble_ui_current_slot() { return desiredSet ? uiSlotOf(desiredPhone) : -1; }
 bool ble_ui_switch(int slot) {
-  if (slot < 0 || slot >= 4 || !uiSlotUsed[slot] || !NimBLEDevice::isBonded(uiSlots[slot])) return false;
+  if (slot < 0 || slot >= uiSlotCount || !NimBLEDevice::isBonded(uiSlots[slot])) return false;
   if (hid_ble()) ble_hid_release_all();  // nothing stays held on the phone being left
   desiredPhone = uiSlots[slot];
   desiredSet = true;
   saveUiSlots();
+  // Clear the HID target and trust at once: until the chosen phone really
+  // links encrypted, nothing is "connected" (no false positive from the
+  // old phone's lingering session).
+  int owner = BleHidTarget::peer(ble_hid_session());
+  if (owner >= 0) ble_hid_disconnected(uint16_t(owner));
+  for (int i = 0; i < MAX_PEERS; i++) {
+    NimBLEAddress a;
+    if (peers[i] < 0 || !peerAddr(peers[i], a) || a != desiredPhone) trustedPhone[i] = -1;
+  }
+  switchAdvUntil = millis() + 60000;  // chosen phone gets the app identity first
   dropPhonePeersExcept(&desiredPhone);   // the old phone goes; only the chosen one may claim HID
   for (int i = 0; i < MAX_PEERS; i++) {  // already linked: claim it right away
     NimBLEAddress a;
@@ -1059,8 +1444,8 @@ void ble_ui_disconnect_current() {
     }
   advertise();
 }
-bool ble_ui_clear_slot(int slot) {
-  if (slot < 0 || slot >= 4 || !uiSlotUsed[slot]) return false;
+// Delete one slot's bond + records and close the gap (screen clear and 180-day expiry share it).
+static void removeUiSlotAt(int slot) {
   NimBLEAddress a = uiSlots[slot];
   if (desiredSet && a == desiredPhone && hid_ble()) ble_hid_release_all();
   for (int i = 0; i < MAX_PEERS; i++) {
@@ -1073,16 +1458,25 @@ bool ble_ui_clear_slot(int slot) {
   savePhones();
   for (int i = 0; i < knownCount; i++)
     if (known[i] == a) { memmove(known + i, known + i + 1, (--knownCount - i) * sizeof *known); break; }
-  uiSlotUsed[slot] = false;
+  for (int i = slot; i + 1 < uiSlotCount; i++) {
+    uiSlots[i] = uiSlots[i + 1];
+    memcpy(uiSlotNames[i], uiSlotNames[i + 1], sizeof uiSlotNames[i]);
+    uiSlotSeen[i] = uiSlotSeen[i + 1];
+  }
+  uiSlotCount--;
   if (desiredSet && a == desiredPhone) desiredSet = false;
   saveUiSlots();
   advertise();
+}
+bool ble_ui_clear_slot(int slot) {
+  if (slot < 0 || slot >= uiSlotCount) return false;
+  removeUiSlotAt(slot);
   board_log("ble: screen cleared slot %d", slot + 1);
   return true;
 }
 
 #else
-void ble_ui_slots(BleUiSlot out[4]) { for (int i = 0; i < 4; i++) out[i] = BleUiSlot{}; }
+int ble_ui_slots(BleUiSlot *, int) { return 0; }
 int ble_ui_current_slot() { return -1; }
 bool ble_ui_switch(int) { return false; }
 void ble_ui_disconnect_current() {}
@@ -1110,6 +1504,14 @@ bool ble_cli_notify(int slot, const uint8_t *p, size_t n, bool video, uint32_t t
     }
   }
   return ok;
+}
+
+void ble_cli_request_mtu(int slot) {
+  int h = slot >= 0 && slot < MAX_PEERS ? peers[slot] : -1;
+  if (h >= 0 && ble_cli_mtu(slot) < 64) {
+    int rc = ble_gattc_exchange_mtu(h, nullptr, nullptr);
+    board_log("ble: cli mtu exchange requested (now %u, rc=%d)", ble_cli_mtu(slot), rc);
+  }
 }
 
 void ble_cli_drop(int slot) {

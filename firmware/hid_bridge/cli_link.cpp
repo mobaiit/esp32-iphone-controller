@@ -28,6 +28,7 @@ struct Session {
 static Preferences prefs;
 static PairedClient clients[MAX_CLIENTS];
 static int clientCount, nextClient;
+static int lastClient = -1;  // the current computer: last paired / authenticated (screen detail page)
 static Session sessions[SLOTS];
 static uint8_t boardId[6];
 static volatile uint32_t gen;  // sessions authenticated since boot
@@ -43,10 +44,12 @@ extern "C" void cli_random(uint8_t *p, size_t n) { esp_fill_random(p, n); }
 
 static void saveClients() {
   prefs.begin("cli", false);
-  prefs.putBytes("c", clients, sizeof clients);
-  prefs.putUChar("n", clientCount);
-  prefs.putUChar("next", nextClient);
+  size_t w = prefs.putBytes("c", clients, sizeof clients);
+  w += prefs.putUChar("n", clientCount);
+  w += prefs.putUChar("next", nextClient);
+  w += prefs.putUChar("last", lastClient < 0 ? 0xFF : lastClient);
   prefs.end();
+  if (w != sizeof clients + 3) board_log("cli: NVS save failed (%u bytes)", (unsigned)w);
 }
 
 // The radio under a slot: ble_link's peer slots, or the Wi-Fi link.
@@ -87,13 +90,17 @@ void cli_begin() {
   prefs.begin("cli", true);
   clientCount = prefs.getUChar("n", 0);
   nextClient = prefs.getUChar("next", 0);
-  if (prefs.getBytes("c", clients, sizeof clients) != sizeof clients || clientCount > MAX_CLIENTS) clientCount = nextClient = 0;
+  lastClient = prefs.getUChar("last", 0xFF);
+  if (prefs.getBytes("c", clients, sizeof clients) != sizeof clients || clientCount > MAX_CLIENTS || nextClient >= MAX_CLIENTS) clientCount = nextClient = 0;
+  if (lastClient >= clientCount)  // older NVS without "last": the most recently added slot is the best guess
+    lastClient = clientCount ? (clientCount == MAX_CLIENTS ? (nextClient + MAX_CLIENTS - 1) % MAX_CLIENTS : clientCount - 1) : -1;
   prefs.end();
 }
 
 void cli_forget_all() {
   memset(clients, 0, sizeof clients);
   clientCount = nextClient = 0;
+  lastClient = -1;
   saveClients();
   for (int i = 0; i < SLOTS; i++)
     if (sessions[i].welcomed) drop(i);
@@ -105,11 +112,17 @@ static int findClient(const uint8_t *id) {
   return -1;
 }
 
-static void plain(int slot, uint8_t type, const uint8_t *p, size_t n) {
+// Handshake reply: never drop silently. A 55-byte paired reply does not fit the
+// default ATT MTU 23, so ask for a bigger MTU and report failure to the caller
+// (ESP-IDF style: check every return, log with a tag, keep state consistent).
+static bool plain(int slot, uint8_t type, const uint8_t *p, size_t n) {
   uint8_t out[80];
   out[0] = type;
   memcpy(out + 1, p, n);
-  notify(slot, out, n + 1, false, 1000);
+  if (slot < CLI_TCP_SLOT && n + 1 > (size_t)mtu(slot) - 3) ble_cli_request_mtu(slot);
+  bool ok = notify(slot, out, n + 1, false, 1000);
+  board_log("cli: reply type=0x%02x len=%u mtu=%u %s", type, unsigned(n + 1), mtu(slot), ok ? "sent" : "FAILED");
+  return ok;
 }
 
 static void error(int slot, const char *why) { plain(slot, CLI_ERROR, (const uint8_t *)why, strlen(why)); }
@@ -118,8 +131,8 @@ static void pair(int slot, const uint8_t *p, size_t n) {
   if (n != 32 + CLI_ID_LEN) return error(slot, "bad pair request");
   if (slot == CLI_TCP_SLOT) return error(slot, "pair over Bluetooth");  // the pairing window is for whoever is near
   // A computer the board is plugged into by USB is near: no window (the user picked the port in the browser).
-  if (slot != CLI_USB_SLOT && !ble_pair_window_open())
-    return error(slot, "pairing window closed: unplug and replug the board, then pair within 3 minutes");
+  if (slot != CLI_USB_SLOT && (!ble_pair_window_open() || ble_pair_kind() == 1))
+    return error(slot, "pairing window closed");  // short: fits even MTU 23
   uint8_t priv[32], pub[32], key[CLI_KEY_LEN];
   esp_fill_random(priv, sizeof priv);
   bool ok = cli_pair(priv, p, pub, key);
@@ -133,13 +146,16 @@ static void pair(int slot, const uint8_t *p, size_t n) {
   }
   memcpy(clients[i].id, id, CLI_ID_LEN);
   memcpy(clients[i].key, key, CLI_KEY_LEN);
+  lastClient = i;  // a successful (re-)pair makes this the current computer; cancel/timeout never reach here
   saveClients();
   uint8_t out[32 + 6 + CLI_MAC_LEN];
   memcpy(out, pub, 32);
   memcpy(out + 32, boardId, 6);
   cli_mac(key, "paired", id, CLI_ID_LEN, NULL, 0, out + 38);
   board_log("cli: paired a new client");
-  plain(slot, CLI_PAIRED, out, sizeof out);
+  // Only close the window once the reply is actually on its way; if it could
+  // not be sent (MTU still small) the computer may retry in the same window.
+  if (plain(slot, CLI_PAIRED, out, sizeof out) && ble_pair_kind() == 2) ble_pair_close_with(BLE_PAIR_PAIRED);
 }
 
 static void hello(int slot, const uint8_t *p, size_t n) {
@@ -152,6 +168,7 @@ static void hello(int slot, const uint8_t *p, size_t n) {
   s.authed = false;
   if (!cli_session(clients[c].key, p + CLI_ID_LEN, bn, s.c2b, s.b2c)) return error(slot, "session failed");
   s.client = c;
+  if (lastClient != c) { lastClient = c; saveClients(); }  // whoever authenticated is the current computer
   s.rx = s.txCtrl = s.txVideo = s.txAudio = 0;
   s.welcomed = true;
   memcpy(out, bn, CLI_NONCE_LEN);
@@ -167,19 +184,31 @@ static void data(int slot, const uint8_t *p, size_t n) {
   if (!s.welcomed || !text || n > RX_CAP + CLI_OVERHEAD) return;
   int len = cli_open(s.c2b, 'C', p, n, &ctr, text);
   if (len < 0) return;  // forged or for another session: ignore
-  if (ctr != s.rx + 1) { drop(slot); return; }  // a replay, or a lost frame: start over
+  // The counter is the GCM nonce: it only has to grow. A gap means a frame
+  // was lost on the way (a write that failed after the sender counted it) --
+  // resync forward instead of dropping the whole session. A counter at or
+  // below the last one is a replay/duplicate: ignore it, keep the session.
+  if (ctr <= s.rx) return;
+  if (ctr != s.rx + 1) board_log("cli: frame counter gap %lu -> %lu, resync", (unsigned long)s.rx, (unsigned long)ctr);
   s.rx = ctr;
   if (!s.authed) {
-    // One computer at a time. The same one may move its session between BLE and Wi-Fi: the new link takes over
-    // and the old one stays up, idle, as its way back.
+    // One computer at a time, latest authenticated wins. The same one may
+    // move its session between BLE and Wi-Fi; a different paired computer
+    // (e.g. the helper while an esp32agent daemon still holds a session)
+    // takes over instead of being dropped with no reply -- it proved the
+    // paired key, and the old link stays up idle as its way back.
     int old = cli_slot();
-    if (old >= 0 && sessions[old].client != s.client) { drop(slot); return; }
-    if (old >= 0) sessions[old].authed = false;
+    if (old >= 0 && old != slot) {
+      if (sessions[old].client != s.client)
+        board_log("cli: session takeover by another paired computer");
+      sessions[old].authed = false;
+    }
     s.authed = true;
     audioOn = false;  // asked again by every session
     gen++;
     board_log(slot == CLI_TCP_SLOT ? "cli: session up (wifi)" : slot == CLI_USB_SLOT ? "cli: session up (usb)" : "cli: session up");
   }
+  board_log("dbg: data slot%d ctr%lu len%d %.24s", slot, (unsigned long)ctr, len, len > 1 ? (const char *)text + 1 : "");
   if (len > 1 && text[0] == 'c') ble_cli_push_cmd((const char *)text + 1, len - 1);
 }
 
@@ -193,6 +222,9 @@ void cli_on_frame(int slot, const uint8_t *p, size_t n) {
 }
 
 void cli_reset(int slot) {
+  board_log("dbg: cli_reset slot%d welcomed%d authed%d", slot,
+            slot >= 0 && slot < SLOTS ? sessions[slot].welcomed : -1,
+            slot >= 0 && slot < SLOTS ? sessions[slot].authed : -1);
   if (slot < 0 || slot >= SLOTS) return;
   sessions[slot].authed = sessions[slot].welcomed = false;
 }
@@ -216,6 +248,17 @@ int cli_slot() {
   return -1;
 }
 
+int cli_paired_count() { return clientCount; }
+
+// Short stable label for the current computer (the protocol carries no name):
+// "PC-XXXX" from its client id, empty when nothing is paired.
+void cli_current_label(char *dst, size_t cap) {
+  int slot = cli_slot();
+  int i = slot >= 0 ? sessions[slot].client : lastClient;
+  if (i < 0 || i >= clientCount) { if (cap) dst[0] = 0; return; }
+  snprintf(dst, cap, "PC-%02X%02X", clients[i].id[0], clients[i].id[1]);
+}
+
 bool cli_send_ctrl(char kind, const char *text, size_t n, uint32_t timeout_ms) {
   int slot = cli_slot();
   if (slot < 0) return false;
@@ -227,12 +270,30 @@ bool cli_send_ctrl(char kind, const char *text, size_t n, uint32_t timeout_ms) {
   buf[0] = (uint8_t)kind;
   memcpy(buf + 1, text, n);
   size_t len = cli_seal(s.b2c, CLI_DATA, 'B', s.txCtrl + 1, buf, n + 1, out);
-  if (!len || !notify(slot, out, len, false, timeout_ms)) {
-    drop(slot);  // the CLI would see a counter gap anyway
-    return false;
+  if (!len) return false;  // sealing failed: nothing was sent, counter untouched
+  uint32_t dbgT0 = millis();
+  bool dbgOk = notify(slot, out, len, false, timeout_ms);
+  board_log("dbg: ctrl '%c' ctr%lu len%u ok%d %lums", kind, (unsigned long)(s.txCtrl + 1), (unsigned)len, dbgOk,
+            (unsigned long)(millis() - dbgT0));
+  if (dbgOk) {
+    s.txCtrl++;  // the counter advances only for a frame that actually went out
+    return true;
   }
-  s.txCtrl++;
-  return true;
+  // Notify failed. On BLE that means the frame was never queued (no host
+  // buffers within the timeout, or the peer is gone): the ciphertext never
+  // left the board, so dropping just this frame and reusing the counter for
+  // the next one is safe, and the computer sees no gap. A status frame is
+  // replaced a second later anyway; a lost reply costs that one command a
+  // timeout, not the whole session. Never drop the connection for this --
+  // that was the intermittent ping failure: the 1 Hz status push starved
+  // for buffers and kicked the CLI link, replies included.
+  // TCP/USB are byte streams: a failed send may have gone out in part, the
+  // stream is desynced, and only a fresh session recovers it.
+  static uint32_t ctrlFails;
+  if (++ctrlFails % 20 == 1)
+    board_log("cli: ctrl '%c' notify failed (%lu total), frame dropped, session kept", kind, (unsigned long)ctrlFails);
+  if (slot == CLI_TCP_SLOT || slot == CLI_USB_SLOT) drop(slot);
+  return false;
 }
 
 size_t cli_video_room() {
