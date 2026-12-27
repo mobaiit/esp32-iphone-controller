@@ -109,4 +109,6 @@ docs/                       设计与对照文档
 
 Based on [ESP32 iPhone Agent](https://github.com/onehumanbeing/esp32-iphone-agent) by Henry Yuan (Manina AI)，在此致谢上游的开源工作。
 
-主体代码采用 MIT 许可证，见 [`LICENSE`](LICENSE) 与 [`NOTICE`](NOTICE)；`firmware/hid_bridge/src/airplay/` 为 UxPlay 移植的 GPL-3.0 代码，发布包含 AirPlay 的固件二进制时须按 GPL-3.0 提供对应源码。公开演示、视频或帖子请注明上游来源。
+本项目以 GNU Affero General Public License v3.0（AGPL-3.0）发布，完整文本见 [`LICENSE`](LICENSE)。
+
+第三方组件保留其原许可证与署名，不因本项目采用 AGPL-3.0 而改变：上游 ESP32 iPhone Agent 的代码为 MIT 许可证，版权声明与署名要求见 [`NOTICE`](NOTICE)，使用、复制或修改上游部分时须保留其版权声明；`firmware/hid_bridge/src/airplay/` 为 UxPlay 移植的 GPL-3.0 代码，发布包含 AirPlay 的固件二进制时须按 GPL-3.0 提供对应源码；其他第三方许可证文件（如 `firmware/hid_bridge/LICENSE-ZECTRIX`）按其原条款执行。公开演示、视频或帖子请注明上游来源。
