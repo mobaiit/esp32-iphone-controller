@@ -30,7 +30,7 @@ SemaphoreHandle_t g_mutex = nullptr;
 // or a flow page (pairing / slots / confirm / net / result) reached
 // from it. Result pages close the loop on each flow: success, timeout
 // and cancel each say what happened and what to do next.
-enum Page { kStatus, kControl, kPairing, kPairDetail, kSlots, kConfirm, kNet, kResult } g_page = kStatus;
+enum Page { kStatus, kControl, kPairing, kPairDetail, kSlots, kConfirm, kNet, kResult, kStandby } g_page = kStatus;
 int g_pair_kind = 1;  // 1 phone, 2 computer (pairing page wording)
 int g_confirm_slot = -2;  // -1 = clear all, -3 = disconnect current, >=0 = clear slot
 // Result page model: title/body are static strings, retry reopens the
@@ -45,7 +45,10 @@ uint32_t g_tap_lock_until = 0;  // debounce: one tap, one action
 int g_slot_page = 0;       // slots page: 4 rows per page, tap < > to scroll
 uint32_t g_last_draw = 0;
 uint32_t g_last_active = 0;  // last touch/button/page activity (idle dim)
-bool g_dimmed = false;
+bool g_dimmed = false;       // standby page: backlight at 25%
+bool g_screen_off = false;   // backlight 0% after 120 s idle / 立即休眠
+Page g_standby_return = kStatus;  // page to restore on wake / standby exit
+int g_standby_left_drawn = -1;
 int g_brightness = 100;  // user brightness %, persisted in NVS
 bool g_bright_dirty = false;  // swipe changed it, save on release
 bool g_dirty = true;
@@ -76,8 +79,9 @@ void backlight_pct(int pct) {
 // noisy touch sample -- direct jumps read as flicker while swiping.
 int g_bl_target = 100, g_bl_current = 100;
 void apply_backlight() {
-  g_bl_target = g_dimmed ? (g_brightness / 4 < 5 ? 5 : g_brightness / 4)
-                         : g_brightness;
+  if (g_screen_off) g_bl_target = 0;
+  else if (g_dimmed) g_bl_target = g_brightness / 4 < 5 ? 5 : g_brightness / 4;
+  else g_bl_target = g_brightness;
 }
 void backlight_ramp() {
   if (g_bl_current == g_bl_target) return;
@@ -386,6 +390,35 @@ void draw_control_page(const Status &st, bool full) {
   draw_button(164, 118, 140, 50, "配网", 8, kCard);
   draw_button(16, 176, 140, 48, "断开手机", 11, kCard);
   draw_button(164, 176, 140, 48, "清除电脑配对", 12, kDanger);
+}
+
+// Standby page (60-120 s idle, backlight 25%): sleep countdown and an
+// immediate-sleep button only -- no connection state here (user call).
+// Countdown repaints only its number rect, once per second.
+int standby_left_s() {
+  uint32_t idle_s = (millis() - g_last_active) / 1000;
+  int left = 120 - (int)idle_s;
+  if (left > 60) left = 60;
+  if (left < 0) left = 0;
+  return left;
+}
+void draw_standby_page(bool full) {
+  if (full) {
+    fill_rect(0, 0, kW, kH, kBg);
+    draw_text_center(160, 56, "待机", kFg);
+    draw_text_center(160, 88, "休眠倒计时", kDim);
+    g_button_count = 0;
+    draw_button(90, 156, 140, 48, "立即休眠", 40);
+    g_standby_left_drawn = -1;
+  }
+  int left = standby_left_s();
+  if (left != g_standby_left_drawn) {
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%d 秒", left);
+    fill_rect(110, 116, 100, 24, kBg);
+    draw_text_center(160, 118, buf, kFg);
+    g_standby_left_drawn = left;
+  }
 }
 
 // Result page: every flow ends here (or auto-returns from here), so the
@@ -766,12 +799,36 @@ bool has_paired(int kind) {
   return paired;
 }
 
+void enter_screen_off() {
+  g_screen_off = true;
+  apply_backlight();  // ramp to 0%; BLE/Wi-Fi/HID keep running
+  ui_ble::log_line("screen off (idle)");
+}
+void wake_screen() {
+  g_screen_off = false;
+  g_dimmed = false;
+  if (g_page == kStandby) g_page = g_standby_return;
+  g_last_active = millis();
+  apply_backlight();
+  g_dirty = true;
+  g_full = true;
+}
+void exit_standby() {
+  g_dimmed = false;
+  g_page = g_standby_return;
+  g_last_active = millis();
+  apply_backlight();
+  g_dirty = true;
+  g_full = true;
+}
+
 void on_tap(int id) {
   g_tap_lock_until = millis() + 350;  // one tap, one action
   switch (id) {
     case 20: g_page = kControl; break;
     case 21: g_page = kStatus; break;
     case 24: g_page = kControl; break;
+    case 40: enter_screen_off(); break;  // 立即休眠 on the standby page
     // Already paired: show the current device first, ask about re-pairing.
     // Nothing paired: straight into the waiting window.
     case 1:
@@ -863,7 +920,10 @@ void ui_task(void *) {
   bool swiping = false;       // brightness gesture armed (long press) and sliding
   bool bright_blocked = false;  // finger moved before the long press: not a brightness gesture
   uint32_t touch_down_at = 0;
+  bool touch_consumed = false;  // wake tap: swallow until release
   uint32_t btn_down_at = 0;
+  bool btn_consumed = false;    // BOOT press that woke the screen
+  bool btn_fired = false;       // BOOT long-press already opened pairing
   uint32_t imu_at = 0;
   int imu_candidate = 0, imu_stable = 0;
   uint32_t stack_check_at = 0;
@@ -897,19 +957,34 @@ void ui_task(void *) {
     int tx, ty;
     bool touched = read_touch(tx, ty);
     if (touched) { last_tx = tx; last_ty = ty; }
-    if (touched) g_last_active = millis();
-    // Idle dim: 90 s without touch on the status/slots pages drops the
-    // backlight to 25% (pairing/provisioning/confirm stay bright).
-    // First tap while dimmed only wakes, it does not press a button.
+    // Idle standby: 60 s without touch on status/control/slots enters
+    // the standby page at 25% backlight; 120 s (or 立即休眠) drops the
+    // backlight to 0%. Pairing/provisioning/confirm/detail/result pages
+    // never standby. Wake tap / BOOT press only wakes, never presses.
     bool dimmable = (g_page == kStatus || g_page == kControl || g_page == kSlots);
-    if (!g_dimmed && dimmable && millis() - g_last_active > 90000) {
-      g_dimmed = true;
-      apply_backlight();
-    }
-    if (g_dimmed && (touched || !dimmable)) {
-      g_dimmed = false;
-      apply_backlight();
-      if (touched && !was_touched) { was_touched = true; vTaskDelay(pdMS_TO_TICKS(10)); continue; }
+    if (g_screen_off) {
+      if (touched && !was_touched) {
+        wake_screen();
+        touch_consumed = true;
+      }
+    } else if (g_page == kStandby) {
+      if (!touched && millis() - g_last_active >= 120000) enter_screen_off();
+    } else if (dimmable) {
+      if (touched) g_last_active = millis();
+      else if (millis() - g_last_active >= 60000) {
+        g_standby_return = g_page;
+        g_page = kStandby;
+        g_dimmed = true;
+        g_standby_left_drawn = -1;
+        apply_backlight();
+        g_dirty = true;
+        g_full = true;
+      }
+    } else {
+      // Exempt page: keep the idle timer fresh so returning to a
+      // dimmable page does not instantly standby/black out.
+      g_last_active = millis();
+      if (g_dimmed) { g_dimmed = false; apply_backlight(); }
     }
     // Brightness: press and hold still for ~0.6 s first, then slide up/down
     // (up brighter, down dimmer), on the status/control/slots pages. A plain
@@ -921,7 +996,7 @@ void ui_task(void *) {
         const Button &b = g_buttons[pending_btn];
         if (b.label && b.label[0])
           paint_button(b.x, b.y, b.w, b.h, b.label,
-                       (b.id == 1 || b.id == 32) ? kAccent
+                       (b.id == 1 || b.id == 32 || b.id == 40) ? kAccent
                        : (b.id == 5 || b.id == 12 || b.id >= 200) ? kDanger : kCard);
         else
           fill_rect(b.x, b.y, b.w, 3, kCard);
@@ -929,7 +1004,7 @@ void ui_task(void *) {
       pending_btn = -1;
       pending_id = -1;
     };
-    if (touched && !was_touched) {
+    if (touched && !was_touched && !touch_consumed) {
       touch_x0 = tx; touch_y0 = ty; bright0 = g_brightness;
       touch_down_at = millis();
       swiping = false; bright_blocked = false; pending_btn = -1; pending_id = -1;
@@ -948,7 +1023,7 @@ void ui_task(void *) {
         }
       }
     }
-    if (touched && was_touched && dimmable) {
+    if (touched && was_touched && dimmable && !touch_consumed) {
       int dx = tx - touch_x0, dy = ty - touch_y0;
       if (!swiping && !bright_blocked) {
         if (abs(dx) > 24 || abs(dy) > 24) {
@@ -978,7 +1053,11 @@ void ui_task(void *) {
       }
     }
     if (!touched && was_touched) {
-      if (swiping) {
+      if (touch_consumed) {
+        touch_consumed = false;  // wake tap swallowed whole
+      } else if (g_page == kStandby && pending_id < 0 && !swiping) {
+        exit_standby();  // tap outside 立即休眠: back to the page before
+      } else if (swiping) {
         if (g_bright_dirty) { g_bright_dirty = false; save_brightness(); }
       } else if (pending_id >= 0 && millis() >= g_tap_lock_until &&
                  pending_page == g_page &&
@@ -1005,15 +1084,31 @@ void ui_task(void *) {
     }
     backlight_ramp();
     was_touched = touched;
-    // BOOT long-press = pairing fallback
+    // BOOT: short press wakes a black screen (consumed, even if held);
+    // long press while awake = pairing fallback. Short press while
+    // awake does nothing.
     if (digitalRead(kPinButton) == LOW) {
-      if (!btn_down_at) btn_down_at = millis();
-      else if (millis() - btn_down_at > 1500 && g_page != kPairing) {
-        open_pairing_flow(1);
-        g_dirty = true; g_full = true;
+      if (!btn_down_at) {
         btn_down_at = millis();
+        btn_fired = false;
+        if (g_screen_off) {
+          wake_screen();
+          btn_consumed = true;
+        }
+      } else if (!btn_consumed && !btn_fired &&
+                 millis() - btn_down_at > 1500 && g_page != kPairing) {
+        btn_fired = true;
+        g_dimmed = false;
+        g_last_active = millis();
+        open_pairing_flow(1);
+        apply_backlight();
+        g_dirty = true; g_full = true;
       }
-    } else btn_down_at = 0;
+    } else {
+      btn_down_at = 0;
+      btn_consumed = false;
+      btn_fired = false;
+    }
 
     if (g_page == kResult && g_result_until && millis() >= g_result_until) {
       g_result_until = 0;
@@ -1054,7 +1149,8 @@ void ui_task(void *) {
     // Only repaint on change (pairing page: 1 s countdown tick). Repainting
     // the full screen every 500 ms made the panel visibly flicker, since a
     // glyph-by-glyph redraw takes a large fraction of that interval.
-    bool tick = ((g_page == kPairing || g_page == kPairDetail || g_page == kNet) && now - g_last_draw > 200);
+    bool tick = ((g_page == kPairing || g_page == kPairDetail || g_page == kNet ||
+                  (g_page == kStandby && !g_screen_off)) && now - g_last_draw > 200);
     if (g_dirty || tick) {
       Status st;
       xSemaphoreTake(g_mutex, portMAX_DELAY);
@@ -1069,6 +1165,7 @@ void ui_task(void *) {
         case kSlots: draw_slots_page(st, g_full); break;
         case kConfirm: draw_confirm_page(g_full); break;
         case kNet: draw_net_page(st, g_full); break;
+        case kStandby: draw_standby_page(g_full); break;
       }
       if (g_hint_until) { g_hint_drawn = -1; draw_bright_hint(); }
       g_last_draw = now;
@@ -1175,14 +1272,16 @@ void set_status(const Status &s) {
               strcmp(s.slots[i].name, g_status.slots[i].name) != 0;
   g_status = s;
   xSemaphoreGive(g_mutex);
-  if (changed) {
-    g_dirty = true;
-    g_last_active = millis();  // state change counts as activity
-    if (g_dimmed) { g_dimmed = false; apply_backlight(); }
-  }
+  // State changes do not reset the idle timer and never wake a black
+  // screen (disconnect while dark stays dark until touch/BOOT).
+  if (changed && g_page != kStandby && !g_screen_off) g_dirty = true;
 }
 
 void open_pairing_page() {
+  g_screen_off = false;
+  g_dimmed = false;
+  g_last_active = millis();
+  apply_backlight();
   open_pairing_flow(1);
   g_dirty = true; g_full = true;
 }
