@@ -2,7 +2,9 @@ Manina AI / ESP32 iPhone Agent
 Copyright (c) 2026 Henry Yuan
 https://github.com/onehumanbeing/esp32-iphone-agent
 
-This project is licensed under the MIT License (see LICENSE).
+The upstream components above remain under their original MIT License.
+This project (esp32-iphone-controller) is licensed under the GNU Affero
+General Public License v3.0 (AGPL-3.0); see LICENSE.
 
 Attribution
 -----------
