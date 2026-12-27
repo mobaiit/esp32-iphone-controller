@@ -20,29 +20,23 @@ constexpr int kW = 320, kH = 240;
 constexpr int kPinMosi = 40, kPinSck = 41, kPinDc = 39, kPinBl = 42;
 constexpr int kPinSda = 1, kPinScl = 2, kPinButton = 0;
 constexpr uint8_t kPcaAddr = 0x19, kTouchAddr = 0x38;
-constexpr uint32_t kPairWindowMs = 180000;
 
 SPIClass spi(HSPI);
 Status g_status;
 SemaphoreHandle_t g_mutex = nullptr;
-// Pages: status and control are separate panels (user requirement).
-// Status only shows state; every operation lives on the control panel
-// or a flow page (pairing / slots / confirm / net / result) reached
-// from it. Result pages close the loop on each flow: success, timeout
-// and cancel each say what happened and what to do next.
-enum Page { kStatus, kControl, kPairing, kPairDetail, kSlots, kConfirm, kNet, kResult, kStandby } g_page = kStatus;
-int g_pair_kind = 1;  // 1 phone, 2 computer (pairing page wording)
-int g_confirm_slot = -2;  // -1 = clear all, -3 = disconnect current, >=0 = clear slot
+// Pages: status and control panels, plus pairing / net / result /
+// standby flow pages. No slot management: pairing is upstream's.
+enum Page { kStatus, kControl, kPairing, kConfirm, kNet, kResult, kStandby } g_page = kStatus;
+bool g_confirm_clear = false;  // confirm page: clear all pairing
 // Result page model: title/body are static strings, retry reopens the
 // same flow (pair kind / provisioning), auto_ms > 0 returns by itself.
 const char *g_result_title = "";
 const char *g_result_body = "";
-int g_result_retry = 0;        // 0 none, 1 pair phone, 2 pair computer, 3 provisioning
+int g_result_retry = 0;        // 0 none, 1 pairing, 3 provisioning
 uint32_t g_result_until = 0;   // auto-return deadline, 0 = wait for tap
 Page g_result_back = kStatus;  // where 返回/自动返回 goes
 bool g_result_good = false;
 uint32_t g_tap_lock_until = 0;  // debounce: one tap, one action
-int g_slot_page = 0;       // slots page: 4 rows per page, tap < > to scroll
 uint32_t g_last_draw = 0;
 uint32_t g_last_active = 0;  // last touch/button/page activity (idle dim)
 bool g_dimmed = false;       // standby page: backlight at 25%
@@ -262,7 +256,6 @@ Status g_drawn;
 bool g_drawn_valid = false;
 int g_pair_left_drawn = -1;
 char g_pair_name_drawn[40] = {0};
-int g_confirm_drawn = -99;
 char g_net_state_drawn[48] = {0};
 uint32_t g_net_entered = 0;
 bool g_net_was_connected = false;  // success only on a fresh join
@@ -312,14 +305,11 @@ void add_tab_buttons() {
 }
 
 // One connection state per device, same wording on every page:
-// 未连接 / 等待配对 / 已连接. "Paired" is not a display state; which
-// device is paired lives only on the pairing detail page.
-const char *link_state(bool connected, int kind, const Status &st) {
-  if (st.pair_outcome == 1 && st.pair_kind == kind) return "等待配对";
+// 未连接 / 等待配对 / 已连接. The upstream pairing window is shared
+// by phone and computer, so both rows wait while it is open.
+const char *link_state(bool connected, const Status &st) {
+  if (!connected && st.pair_left_s > 0) return "等待配对";
   return connected ? "已连接" : "未连接";
-}
-bool link_waiting(int kind, const Status &st) {
-  return st.pair_outcome == 1 && st.pair_kind == kind;
 }
 
 void draw_status_page(const Status &st, bool full) {
@@ -334,8 +324,6 @@ void draw_status_page(const Status &st, bool full) {
     g_drawn_valid = false;
     g_pair_name_drawn[0] = 0;
   }
-  // Board identity line under the tabs.
-  fit_text(buf, sizeof(buf), st.ble_name[0] ? st.ble_name : "ESP32 Agent", 288);
   if (strcmp(buf, g_pair_name_drawn) != 0) {
     fill_rect(16, 54, 288, 22, kBg);
     draw_text(16, 55, buf, kFg);
@@ -343,20 +331,20 @@ void draw_status_page(const Status &st, bool full) {
   }
   struct Row { bool on; const char *val; bool good; };
   Row rows[4] = {
-    {st.hid_connected || link_waiting(1, st), link_state(st.hid_connected, 1, st), st.hid_connected},
-    {st.cli_connected || link_waiting(2, st), link_state(st.cli_connected, 2, st), st.cli_connected},
+    {st.hid_connected || st.pair_left_s > 0, link_state(st.hid_connected, st), st.hid_connected},
+    {st.cli_connected || st.pair_left_s > 0, link_state(st.cli_connected, st), st.cli_connected},
     {st.wifi_connected, st.wifi_connected ? st.ip
                         : (strcmp(st.wifi_mode, "ap") == 0 ? "热点" : "未连接"),
      st.wifi_connected},
     {st.airplay > 0, st.airplay == 2 ? "投屏中" : (st.airplay == 1 ? "已连接" : "未连接"),
      st.airplay > 0},
   };
-  bool prev_on[4] = {g_drawn.hid_connected || link_waiting(1, g_drawn),
-                     g_drawn.cli_connected || link_waiting(2, g_drawn),
+  bool prev_on[4] = {g_drawn.hid_connected || g_drawn.pair_left_s > 0,
+                     g_drawn.cli_connected || g_drawn.pair_left_s > 0,
                      g_drawn.wifi_connected, g_drawn.airplay > 0};
   char prev_val[4][24];
-  snprintf(prev_val[0], 24, "%s", link_state(g_drawn.hid_connected, 1, g_drawn));
-  snprintf(prev_val[1], 24, "%s", link_state(g_drawn.cli_connected, 2, g_drawn));
+  snprintf(prev_val[0], 24, "%s", link_state(g_drawn.hid_connected, g_drawn));
+  snprintf(prev_val[1], 24, "%s", link_state(g_drawn.cli_connected, g_drawn));
   snprintf(prev_val[2], 24, "%s", g_drawn.wifi_connected ? g_drawn.ip
                         : (strcmp(g_drawn.wifi_mode, "ap") == 0 ? "热点" : "未连接"));
   snprintf(prev_val[3], 24, "%s",
@@ -384,12 +372,9 @@ void draw_control_page(const Status &st, bool full) {
   draw_tabs(true, st);
   g_button_count = 0;
   add_tab_buttons();
-  draw_button(16, 60, 140, 50, "配对手机", 1);
-  draw_button(164, 60, 140, 50, "配对电脑", 10, kCard);
-  draw_button(16, 118, 140, 50, "切换手机", 2, kCard);
-  draw_button(164, 118, 140, 50, "配网", 8, kCard);
-  draw_button(16, 176, 140, 48, "断开手机", 11, kCard);
-  draw_button(164, 176, 140, 48, "清除电脑配对", 12, kDanger);
+  draw_button(16, 60, 288, 50, "配对", 1);
+  draw_button(16, 118, 288, 50, "配网", 8, kCard);
+  draw_button(16, 176, 288, 48, "清除全部配对", 5, kDanger);
 }
 
 // Standby page (60-120 s idle, backlight 25%): sleep countdown and an
@@ -433,8 +418,7 @@ void draw_result_page(bool full) {
   fit_text(buf, sizeof(buf), g_result_body, 288);
   draw_text(16, 112, buf, kDim);
   g_button_count = 0;
-  const char *back_label = g_result_back == kControl ? "返回控制"
-                           : g_result_back == kSlots ? "切换手机" : "返回状态";
+  const char *back_label = g_result_back == kControl ? "返回控制" : "返回状态";
   if (g_result_retry) {
     draw_button(16, 184, 140, 44, "再试一次", 22);
     draw_button(164, 184, 140, 44, back_label, 4, kCard);
@@ -462,168 +446,31 @@ void draw_pairing_page(const Status &st, bool full) {
   char buf[80];
   if (full) {
     fill_rect(0, 0, kW, kH, kBg);
-    draw_text(16, 11, g_pair_kind == 2 ? "配对电脑" : "配对新手机", kFg);
+    draw_text(16, 11, "配对", kFg);
     divider(42);
-    if (g_pair_kind == 2) {
-      draw_text(16, 86, "电脑点连接", kDim);
-      draw_text(16, 112, "重新配对换电脑", kDim);
-    } else {
-      draw_text(16, 86, "手机: 设置-辅助功能-触控", kDim);
-      draw_text(16, 112, "辅助触控-设备-蓝牙设备", kDim);
-    }
-    draw_text_center(160, 138, "等待配对", kAccent);
+    draw_text(16, 80, "手机: 辅助功能-触控-辅助触控", kDim);
+    draw_text(16, 104, "设备-蓝牙设备里选择", kDim);
+    draw_text(16, 128, "电脑: 小助手里点连接", kDim);
+    draw_text_center(160, 152, "等待配对", kAccent);
     g_button_count = 0;
     draw_button(90, 192, 140, 40, "取消", 3, kCard);
     g_pair_left_drawn = -1;
     g_pair_name_drawn[0] = 0;
   }
-  snprintf(buf, sizeof(buf), "蓝牙名 %s%s", g_pair_kind == 2 ? "CLI " : "", st.ble_name);
+  snprintf(buf, sizeof(buf), "蓝牙名 %s", st.ble_name);
   fit_text(buf, sizeof(buf), buf, 288);
   if (strcmp(buf, g_pair_name_drawn) != 0) {
     fill_rect(16, 52, 288, 22, kBg);
     draw_text(16, 53, buf, kFg);
     strncpy(g_pair_name_drawn, buf, sizeof(g_pair_name_drawn) - 1);
   }
-  int left = st.pair_left_s;  // snapshot from the core state machine
+  int left = st.pair_left_s;
   if (left != g_pair_left_drawn) {
-    // Big centred countdown, only its rect repaints each second.
-    fill_rect(90, 162, 140, 26, kBg);
-    snprintf(buf, sizeof(buf), "%d", left);
-    int w = text_vwidth(buf, 2) + 6 + text_vwidth("秒");
-    int x = 160 - w / 2;
-    draw_text(x, 162, buf, kFg, 2);
-    draw_text(x + text_vwidth(buf, 2) + 6, 168, "秒", kDim);
+    fill_rect(90, 172, 140, 20, kBg);
+    snprintf(buf, sizeof(buf), "%d 秒", left);
+    draw_text_center(160, 174, buf, kFg);
     g_pair_left_drawn = left;
   }
-}
-
-// Pairing detail: shown first when a device is already paired, so tapping
-// 配对手机/配对电脑 never jumps straight into a new pairing window. Shows
-// the current device and the one connection state; 重新配对 is explicit,
-// 返回控制 leaves the existing pairing untouched.
-char g_detail_state_drawn[64] = {0};
-void draw_pair_detail_page(const Status &st, bool full) {
-  bool computer = g_pair_kind == 2;
-  char name[48] = {0};
-  int records = 0;
-  if (computer) {
-    snprintf(name, sizeof(name), "%s", st.cli_paired_label[0] ? st.cli_paired_label : "电脑");
-    records = st.cli_paired_count;
-  } else {
-    const char *cur = nullptr, *first = nullptr;
-    for (int i = 0; i < st.slot_count && i < Status::kMaxSlots; i++) {
-      if (!st.slots[i].bonded) continue;
-      records++;
-      if (!first) first = st.slots[i].name;
-      if (st.slots[i].current) cur = st.slots[i].name;
-    }
-    snprintf(name, sizeof(name), "%s", cur ? cur : (first ? first : "手机"));
-  }
-  if (full) {
-    fill_rect(0, 0, kW, kH, kBg);
-    draw_text(16, 11, computer ? "配对电脑" : "配对手机", kFg);
-    divider(42);
-    draw_text(16, 58, computer ? "当前电脑" : "当前手机", kDim);
-    char fitted[48];
-    fit_text(fitted, sizeof(fitted), name, 288);
-    draw_text(16, 86, fitted, kFg);
-    char buf[48];
-    snprintf(buf, sizeof(buf), "配对记录 %d", records);
-    draw_text(16, 146, buf, kDim);
-    g_button_count = 0;
-    draw_button(16, 184, 140, 44, "重新配对", 32);
-    draw_button(164, 184, 140, 44, "返回控制", 24, kCard);
-    g_detail_state_drawn[0] = 0;
-  }
-  // State line, partial refresh only (same wording as every other page).
-  char line[64];
-  bool connected = computer ? st.cli_connected : st.hid_connected;
-  if (computer && connected)
-    snprintf(line, sizeof(line), "连接状态 %s %s", link_state(true, 2, st), st.cli_via);
-  else
-    snprintf(line, sizeof(line), "连接状态 %s", link_state(connected, g_pair_kind, st));
-  if (strcmp(line, g_detail_state_drawn) != 0) {
-    fill_rect(16, 116, 288, 22, kBg);
-    dot(16, 116, connected || link_waiting(g_pair_kind, st));
-    draw_text(34, 116, line, connected ? kGood : kDim);
-    strncpy(g_detail_state_drawn, line, sizeof(g_detail_state_drawn) - 1);
-  }
-}
-
-void draw_slots_page(const Status &st, bool full) {
-  const int kRows = 4;
-  int pages = (st.slot_count + kRows - 1) / kRows;
-  if (pages < 1) pages = 1;
-  if (g_slot_page >= pages) g_slot_page = pages - 1;
-  if (g_slot_page < 0) g_slot_page = 0;
-  if (full) {
-    fill_rect(0, 0, kW, kH, kBg);
-    draw_text(16, 11, "切换手机", kFg);
-    if (pages <= 1) draw_text_right(304, 11, "点选目标手机", kDim);
-    divider(42);
-    g_drawn_valid = false;
-  }
-  // Page indicator + scroll buttons, repainted only when the page/count changes.
-  static int drawn_page = -1, drawn_pages = -1, drawn_count = -1;
-  if (full || drawn_page != g_slot_page || drawn_pages != pages || drawn_count != st.slot_count) {
-    fill_rect(150, 8, 154, 26, kBg);
-    if (pages > 1) {
-      char buf[24];
-      snprintf(buf, sizeof(buf), "%d/%d", g_slot_page + 1, pages);
-      draw_text_right(232, 11, buf, kDim);
-      paint_button(240, 8, 30, 26, "<", g_slot_page > 0 ? kCard : kBg);
-      paint_button(274, 8, 30, 26, ">", g_slot_page + 1 < pages ? kCard : kBg);
-    }
-    drawn_page = g_slot_page; drawn_pages = pages; drawn_count = st.slot_count;
-    g_drawn_valid = false;  // rows below repaint for the new page
-  }
-  // Rebuild touch registry silently; paint only changed rows.
-  g_button_count = 0;
-  if (pages > 1) {
-    if (g_slot_page > 0) add_button(240, 8, 30, 26, "<", 30);
-    if (g_slot_page + 1 < pages) add_button(274, 8, 30, 26, ">", 31);
-  }
-  for (int r = 0; r < kRows; r++) {
-    int i = g_slot_page * kRows + r;
-    int y = 50 + r * 38;
-    SlotInfo empty;
-    const SlotInfo &s = i < st.slot_count ? st.slots[i] : empty;
-    if (i < st.slot_count && s.bonded) add_button(16, y, 224, 34, "", 100 + i);
-    if (i < st.slot_count && s.bonded) add_button(248, y + 4, 56, 26, "清除", 200 + i);
-    const SlotInfo &o = i < g_drawn.slot_count ? g_drawn.slots[i] : empty;
-    bool changed = !g_drawn_valid || s.bonded != o.bonded ||
-                   s.connected != o.connected || s.current != o.current ||
-                   strcmp(s.name, o.name) != 0;
-    if (!changed) continue;
-    uint16_t card = s.current ? kCurrent : kCard;
-    fill_round(16, y, 288, 34, card);
-    char buf[48], name[32];
-    fit_text(name, sizeof(name),
-             s.bonded ? (s.name[0] ? s.name : "手机") : (i == st.slot_count ? "未配对" : ""), 168);
-    if (i <= st.slot_count) snprintf(buf, sizeof(buf), "%d  %s", i + 1, name);
-    else buf[0] = 0;
-    draw_text(28, y + 7, buf, s.bonded ? kFg : kDim);
-    if (s.connected) draw_text_right(236, y + 7, "已连接", kGood);
-    else if (s.current) draw_text_right(236, y + 7, "未连接", kDim);
-    else if (s.bonded) draw_text_right(236, y + 7, "切换", kAccent);
-    if (s.bonded) paint_button(248, y + 4, 56, 26, "清除", kDanger, card);
-  }
-  // Empty list: the next step is pairing, not clearing. Bottom-right
-  // button follows the count; repaint it when emptiness flips.
-  static int drawn_empty = -1;
-  int empty = st.slot_count == 0 ? 1 : 0;
-  if (full || drawn_empty != empty) {
-    draw_button(16, 204, 104, 32, "返回控制", 24, kCard);
-    if (empty) draw_button(200, 204, 104, 32, "配对手机", 1);
-    else draw_button(200, 204, 104, 32, "清除全部", 5, kDanger);
-    drawn_empty = empty;
-  } else {
-    add_button(16, 204, 104, 32, "返回控制", 24);
-    if (empty) add_button(200, 204, 104, 32, "配对手机", 1);
-    else add_button(200, 204, 104, 32, "清除全部", 5);
-  }
-  g_drawn = st;
-  g_drawn_valid = true;
 }
 
 void draw_net_page(const Status &st, bool full) {
@@ -668,17 +515,13 @@ void draw_net_page(const Status &st, bool full) {
 }
 
 void draw_confirm_page(bool full) {
-  if (!full && g_confirm_drawn == g_confirm_slot) return;
+  if (!full) return;
   fill_rect(0, 0, kW, kH, kBg);
-  draw_text_center(160, 58, g_confirm_slot == -3 ? "断开当前手机?"
-                            : g_confirm_slot == -4 ? "清除电脑配对?"
-                            : g_confirm_slot < 0 ? "清除全部配对?" : "清除此手机配对?", kFg);
-  draw_text_center(160, 92, g_confirm_slot == -3 ? "配对记录保留"
-                            : g_confirm_slot == -4 ? "电脑重新配对" : "配对记录将删除", kDim);
+  draw_text_center(160, 58, "清除全部配对?", kFg);
+  draw_text_center(160, 92, "手机电脑重新配对", kDim);
   g_button_count = 0;
-  draw_button(24, 140, 128, 48, "确认", 6, g_confirm_slot == -3 ? kAccent : kDanger);
+  draw_button(24, 140, 128, 48, "确认", 6, kDanger);
   draw_button(168, 140, 128, 48, "取消", 7, kCard);
-  g_confirm_drawn = g_confirm_slot;
 }
 
 // Auto-rotation: landscape layout, flips 180 degrees so text stays upright
@@ -780,24 +623,13 @@ bool read_touch(int &tx, int &ty) {
 }
 
 
-void open_pairing_flow(int kind) {
-  g_pair_kind = kind;
-  // Already open (double tap / BOOT): just show the page, never reset
-  // the countdown by reopening the window.
-  if (ui_ble::pairing_open() || ui_ble::open_pairing(kPairWindowMs, kind))
-    g_page = kPairing;
+void open_pairing_flow() {
+  // One upstream pairing window for phone and computer alike. Already
+  // open (double tap / BOOT): just show the page, do not reset it.
+  if (!ui_ble::pairing_open()) ui_ble::open_pairing();
+  g_page = kPairing;
 }
 
-bool has_paired(int kind) {
-  bool paired = false;
-  xSemaphoreTake(g_mutex, portMAX_DELAY);
-  if (kind == 2) paired = g_status.cli_paired_count > 0;
-  else
-    for (int i = 0; i < g_status.slot_count && i < Status::kMaxSlots; i++)
-      if (g_status.slots[i].bonded) paired = true;
-  xSemaphoreGive(g_mutex);
-  return paired;
-}
 
 void enter_screen_off() {
   g_screen_off = true;
@@ -827,56 +659,19 @@ void on_tap(int id) {
   switch (id) {
     case 20: g_page = kControl; break;
     case 21: g_page = kStatus; break;
-    case 24: g_page = kControl; break;
     case 40: enter_screen_off(); break;  // 立即休眠 on the standby page
-    // Already paired: show the current device first, ask about re-pairing.
-    // Nothing paired: straight into the waiting window.
-    case 1:
-      g_pair_kind = 1;
-      if (has_paired(1)) g_page = kPairDetail;
-      else open_pairing_flow(1);
-      break;
-    case 10:
-      g_pair_kind = 2;
-      if (has_paired(2)) g_page = kPairDetail;
-      else open_pairing_flow(2);
-      break;
-    case 32: open_pairing_flow(g_pair_kind); break;  // 重新配对, confirmed on the detail page
-    case 2: g_page = kSlots; break;
-    case 3:  // cancel pairing: stop waiting, straight back to control;
-             // the existing pairing is untouched
+    case 1: open_pairing_flow(); break;
+    case 3:  // cancel pairing: close the window, existing bonds untouched
       ui_ble::close_pairing();
       g_page = kControl;
       break;
     case 4: g_page = g_result_back; break;
-    case 5: g_confirm_slot = -1; g_page = kConfirm; break;
-    case 11: {  // disconnect current phone (bond kept)
-      bool hid;
-      xSemaphoreTake(g_mutex, portMAX_DELAY);
-      hid = g_status.hid_connected;
-      xSemaphoreGive(g_mutex);
-      if (hid) { g_confirm_slot = -3; g_page = kConfirm; }
-      else show_result("手机未连接", "先配对手机再断开", false, 1, 0, kControl);
-      break;
-    }
+    case 5: g_confirm_clear = true; g_page = kConfirm; break;
     case 6:
-      if (g_confirm_slot == -4) {
-        ui_ble::clear_computers();
-        show_result("已清除电脑配对", "点配对电脑重新配对", true, 0, 2500, kControl);
-      } else if (g_confirm_slot == -3) {
-        ui_ble::disconnect_current();
-        show_result("已断开手机", "配对记录保留", true, 0, 2500, kStatus);
-      } else if (g_confirm_slot < 0) {
-        ui_ble::clear_all_bonds();
-        show_result("已清除配对", "全部配对记录已删除", true, 0, 2500, kSlots);
-      } else if (ui_ble::clear_slot(g_confirm_slot)) {
-        show_result("已清除配对", "此手机配对记录已删除", true, 0, 2500, kSlots);
-      } else {
-        show_result("清除失败", "此手机记录不存在", false, 0, 2500, kSlots);
-      }
+      ui_ble::clear_all_bonds();  // upstream unpair opens a fresh window
+      show_result("已清除配对", "配对窗口已打开", true, 0, 2500, kControl);
       break;
-    case 12: g_confirm_slot = -4; g_page = kConfirm; break;
-    case 7: g_page = (g_confirm_slot == -3 || g_confirm_slot == -4) ? kControl : kSlots; break;
+    case 7: g_page = kControl; break;
     case 8: {
       xSemaphoreTake(g_mutex, portMAX_DELAY);
       g_net_was_connected = g_status.wifi_connected;
@@ -885,24 +680,14 @@ void on_tap(int id) {
       break;
     }
     case 9: ui_ble::close_provisioning(); g_page = kStatus; break;
-    case 22:  // retry the flow that just timed out / was cancelled
+    case 22:  // retry the flow that just timed out
       if (g_result_retry == 3) {
         ui_ble::open_provisioning(); g_net_entered = millis(); g_page = kNet;
-      } else if (g_result_retry == 1 || g_result_retry == 2) {
-        open_pairing_flow(g_result_retry);
+      } else if (g_result_retry == 1) {
+        open_pairing_flow();
       }
       break;
-    default:
-      if (id == 30) { if (g_slot_page > 0) g_slot_page--; }
-      else if (id == 31) { g_slot_page++; }
-      else if (id >= 100 && id < 100 + Status::kMaxSlots) {
-        if (ui_ble::switch_to_slot(id - 100))
-          show_result("正在切换", "等待手机连接", true, 0, 3000, kStatus);
-        else
-          show_result("切换失败", "此手机未配对", false, 0, 2500, kSlots);
-      }
-      else if (id >= 200 && id < 200 + Status::kMaxSlots) { g_confirm_slot = id - 200; g_page = kConfirm; }
-      break;
+    default: break;
   }
   g_dirty = true;
   g_full = true;
@@ -913,7 +698,7 @@ void ui_task(void *) {
   int touch_x0 = 0, touch_y0 = 0, bright0 = 100, pending_btn = -1;
   // Pending tap identity: button id + page + rect at press time. The
   // registry is rebuilt on redraws, so an index alone could fire a
-  // different button if slots changed under the finger.
+  // different button if the page changed under the finger.
   int pending_id = -1, last_tx = 0, last_ty = 0;
   Page pending_page = kStatus;
   Button pending_rect{};
@@ -957,11 +742,11 @@ void ui_task(void *) {
     int tx, ty;
     bool touched = read_touch(tx, ty);
     if (touched) { last_tx = tx; last_ty = ty; }
-    // Idle standby: 60 s without touch on status/control/slots enters
+    // Idle standby: 60 s without touch on status/control enters
     // the standby page at 25% backlight; 120 s (or 立即休眠) drops the
     // backlight to 0%. Pairing/provisioning/confirm/detail/result pages
     // never standby. Wake tap / BOOT press only wakes, never presses.
-    bool dimmable = (g_page == kStatus || g_page == kControl || g_page == kSlots);
+    bool dimmable = (g_page == kStatus || g_page == kControl);
     if (g_screen_off) {
       if (touched && !was_touched) {
         wake_screen();
@@ -987,7 +772,7 @@ void ui_task(void *) {
       if (g_dimmed) { g_dimmed = false; apply_backlight(); }
     }
     // Brightness: press and hold still for ~0.6 s first, then slide up/down
-    // (up brighter, down dimmer), on the status/control/slots pages. A plain
+    // (up brighter, down dimmer), on the status/control pages. A plain
     // swipe or tap never touches brightness -- the old swipe-anywhere version
     // was far too easy to trigger by accident. Buttons fire on release, so
     // holding on a button arms brightness instead of pressing it.
@@ -996,8 +781,8 @@ void ui_task(void *) {
         const Button &b = g_buttons[pending_btn];
         if (b.label && b.label[0])
           paint_button(b.x, b.y, b.w, b.h, b.label,
-                       (b.id == 1 || b.id == 32 || b.id == 40) ? kAccent
-                       : (b.id == 5 || b.id == 12 || b.id >= 200) ? kDanger : kCard);
+                       (b.id == 1 || b.id == 40) ? kAccent
+                       : b.id == 5 ? kDanger : kCard);
         else
           fill_rect(b.x, b.y, b.w, 3, kCard);
       }
@@ -1100,7 +885,7 @@ void ui_task(void *) {
         btn_fired = true;
         g_dimmed = false;
         g_last_active = millis();
-        open_pairing_flow(1);
+        open_pairing_flow();
         apply_backlight();
         g_dirty = true; g_full = true;
       }
@@ -1127,29 +912,18 @@ void ui_task(void *) {
       if (wifi && !g_net_was_connected && millis() - g_net_entered > 2000)
         show_result("配网成功", "已连接家里 Wi-Fi", true, 0, 3000, kStatus);
     }
-    if (g_page == kPairing) {
-      // Core state machine outcome (snapshot): paired / timeout /
-      // cancelled each land on the result page with a next step.
-      int outcome, kind;
-      xSemaphoreTake(g_mutex, portMAX_DELAY);
-      outcome = g_status.pair_outcome;
-      kind = g_status.pair_kind;
-      xSemaphoreGive(g_mutex);
-      if (outcome == 2)
-        show_result("配对成功", kind == 2 ? "电脑已连接" : "当前目标手机", true, 0, 2500, kControl);
-      else if (outcome == 3)  // timeout only ends the wait; the old pairing stays
-        show_result("配对超时", "未配对新设备", false, kind ? kind : g_pair_kind, 0, kControl);
-      else if (outcome == 4) {  // cancelled: straight back to control
-        g_page = kControl;
-        g_dirty = true;
-        g_full = true;
-      }
+    if (g_page == kPairing && !ui_ble::pairing_open()) {
+      // Window timed out or was closed: back to control. A device that
+      // paired shows up connected on the status page.
+      g_page = kControl;
+      g_dirty = true;
+      g_full = true;
     }
     uint32_t now = millis();
     // Only repaint on change (pairing page: 1 s countdown tick). Repainting
     // the full screen every 500 ms made the panel visibly flicker, since a
     // glyph-by-glyph redraw takes a large fraction of that interval.
-    bool tick = ((g_page == kPairing || g_page == kPairDetail || g_page == kNet ||
+    bool tick = ((g_page == kPairing || g_page == kNet ||
                   (g_page == kStandby && !g_screen_off)) && now - g_last_draw > 200);
     if (g_dirty || tick) {
       Status st;
@@ -1161,8 +935,6 @@ void ui_task(void *) {
         case kControl: draw_control_page(st, g_full); break;
         case kResult: draw_result_page(g_full); break;
         case kPairing: draw_pairing_page(st, g_full); break;
-        case kPairDetail: draw_pair_detail_page(st, g_full); break;
-        case kSlots: draw_slots_page(st, g_full); break;
         case kConfirm: draw_confirm_page(g_full); break;
         case kNet: draw_net_page(st, g_full); break;
         case kStandby: draw_standby_page(g_full); break;
@@ -1251,8 +1023,6 @@ void set_status(const Status &s) {
   bool changed = s.hid_connected != g_status.hid_connected ||
                  s.cli_connected != g_status.cli_connected ||
                  strcmp(s.cli_via, g_status.cli_via) != 0 ||
-                 s.cli_paired_count != g_status.cli_paired_count ||
-                 strcmp(s.cli_paired_label, g_status.cli_paired_label) != 0 ||
                  s.wifi_connected != g_status.wifi_connected ||
                  strcmp(s.wifi_mode, g_status.wifi_mode) != 0 ||
                  strcmp(s.ap_ssid, g_status.ap_ssid) != 0 ||
@@ -1260,16 +1030,9 @@ void set_status(const Status &s) {
                  s.airplay != g_status.airplay ||
                  strcmp(s.ble_name, g_status.ble_name) != 0 ||
                  strcmp(s.fw_version, g_status.fw_version) != 0 ||
-                 s.pair_outcome != g_status.pair_outcome ||
-                 s.pair_kind != g_status.pair_kind;
+                 (s.pair_left_s > 0) != (g_status.pair_left_s > 0);
   // pair_left_s deliberately excluded: the pairing page ticks at
   // 200 ms and repaints only the countdown rect when the second flips.
-  if (s.slot_count != g_status.slot_count) changed = true;
-  for (int i = 0; i < Status::kMaxSlots && !changed; i++)
-    changed = s.slots[i].bonded != g_status.slots[i].bonded ||
-              s.slots[i].connected != g_status.slots[i].connected ||
-              s.slots[i].current != g_status.slots[i].current ||
-              strcmp(s.slots[i].name, g_status.slots[i].name) != 0;
   g_status = s;
   xSemaphoreGive(g_mutex);
   // State changes do not reset the idle timer and never wake a black
@@ -1282,7 +1045,7 @@ void open_pairing_page() {
   g_dimmed = false;
   g_last_active = millis();
   apply_backlight();
-  open_pairing_flow(1);
+  open_pairing_flow();
   g_dirty = true; g_full = true;
 }
 

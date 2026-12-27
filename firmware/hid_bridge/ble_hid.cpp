@@ -107,6 +107,9 @@ static void send(int input, const void *data, size_t size);
 
 // Release every input on the current target (switching/disconnecting/clearing from the screen
 // must not leave a button or key held on the phone being dropped).
+// Upstream interface: mouse unsubscribe releases that peer's target claim.
+void ble_hid_release_target(uint16_t handle) { target.disconnect(handle); }
+
 void ble_hid_release_all() {
   if (!hidDevice || BleHidTarget::peer(target.session()) < 0) return;
   if (!ble_hid_command_begin(target.session())) return;

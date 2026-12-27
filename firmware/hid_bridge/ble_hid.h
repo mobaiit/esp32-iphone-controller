@@ -10,6 +10,7 @@ bool ble_hid_absolute();
 void ble_hid_begin(NimBLEServer *server);
 void ble_hid_disconnected(uint16_t handle);
 bool ble_hid_ready();
+void ble_hid_release_target(uint16_t handle);  // mouse unsubscribe (upstream interface)
 void ble_hid_release_all();  // zero mouse/keyboard/consumer reports to the current target
 void ble_hid_poll(bool timedHold);
 uint32_t ble_hid_session();

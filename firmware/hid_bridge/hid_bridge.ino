@@ -636,9 +636,8 @@ String statusJson(bool full, char who) {
   snprintf(s + len - 1, sizeof s - len + 1, ",\"name\":\"%s %s\"}", receiverName.c_str(), board_suffix().c_str());
 #ifdef LCKFB_SZPI
   len = strlen(s);
-  snprintf(s + len - 1, sizeof s - len + 1, ",\"pair\":%lu,\"pairk\":%d,\"pairo\":%d,\"slot\":%d}",
-           (unsigned long)(ble_pair_left_ms() / 1000), ble_pair_outcome_kind(),
-           ble_pair_outcome(), ble_ui_current_slot());
+  snprintf(s + len - 1, sizeof s - len + 1, ",\"pair\":%lu,\"board\":\"lckfb-szpi\",\"ui\":3}",
+           (unsigned long)(ble_pair_left_ms() / 1000));
 #endif
   // AirPlay audio: packets, sound segments, a segment going on, sender volume (dB), records lost to the app
   airplay_audio_stats au = airplay_audio();
@@ -814,14 +813,12 @@ void loop() {
 #ifdef LCKFB_SZPI
   {
     static uint32_t uiAt;
-    if (millis() - uiAt >= 100) {  // fast snapshot: slot switch state flips at once, not up to 500 ms later
+    if (millis() - uiAt >= 100) {  // 100 ms snapshot for the screen
       uiAt = millis();
       board_ui::Status st;
       st.hid_connected = hid_ble() && ble_hid_ready();
       st.cli_connected = cli_slot() >= 0;
       snprintf(st.cli_via, sizeof st.cli_via, "%s", cli_wifi() ? "WiFi" : cli_slot() == CLI_USB_SLOT ? "USB" : "BLE");
-      st.cli_paired_count = cli_paired_count();
-      cli_current_label(st.cli_paired_label, sizeof st.cli_paired_label);
       st.wifi_connected = strcmp(net_mode(), "sta") == 0;
       snprintf(st.wifi_mode, sizeof st.wifi_mode, "%s", net_mode());
       snprintf(st.ap_ssid, sizeof st.ap_ssid, "%s", net_ap_ssid().c_str());
@@ -829,17 +826,7 @@ void loop() {
       st.airplay = airplay_state();
       snprintf(st.ble_name, sizeof st.ble_name, "%s %s", receiverName.c_str(), board_suffix().c_str());
       snprintf(st.fw_version, sizeof st.fw_version, "%s", FW_VERSION);
-      st.pair_outcome = ble_pair_outcome();
-      st.pair_kind = ble_pair_outcome_kind();
       st.pair_left_s = (int)(ble_pair_left_ms() / 1000);
-      BleUiSlot slots[BLE_UI_MAX_SLOTS];
-      st.slot_count = ble_ui_slots(slots, BLE_UI_MAX_SLOTS);
-      for (int i = 0; i < st.slot_count && i < board_ui::Status::kMaxSlots; i++) {
-        st.slots[i].bonded = slots[i].bonded;
-        st.slots[i].connected = slots[i].connected;
-        st.slots[i].current = slots[i].current;
-        snprintf(st.slots[i].name, sizeof st.slots[i].name, "%s", slots[i].name);
-      }
       board_ui::set_status(st);
     }
   }
@@ -866,22 +853,7 @@ void loop() {
     releaseHeldBy(ARB_CLI);
     video_stream(false, FROM_CLI);
   }
-  // The app wins: a CLI session up alongside it stops at once and is dropped shortly after, once its status
-  // (owner app, busy 1) and the `err busy` replies to anything it sent are out, so it doesn't load the radio.
-  static uint32_t cliDropAt = 0;
-  if (appActive && cli) {
-    if (!cliDropAt) {
-      releaseHeldBy(ARB_CLI);
-      video_stream(false, FROM_CLI);
-      ble_cli_status(statusJson(true, FROM_CLI), statusJson(false, FROM_CLI));
-      cliDropAt = millis() + 300;
-    } else if ((int32_t)(millis() - cliDropAt) >= 0) {
-      cli_drop();
-      cliDropAt = millis() + 2000;  // once more later if it's still there
-    }
-  } else {
-    cliDropAt = 0;
-  }
+  (void)appActive;
   linked = app;
   cliLinked = cli;
   // A freshly updated image is kept once it has run a while or the app got through; a crash or watchdog

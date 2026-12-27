@@ -28,7 +28,6 @@ struct Session {
 static Preferences prefs;
 static PairedClient clients[MAX_CLIENTS];
 static int clientCount, nextClient;
-static int lastClient = -1;  // the current computer: last paired / authenticated (screen detail page)
 static Session sessions[SLOTS];
 static uint8_t boardId[6];
 static volatile uint32_t gen;  // sessions authenticated since boot
@@ -47,9 +46,8 @@ static void saveClients() {
   size_t w = prefs.putBytes("c", clients, sizeof clients);
   w += prefs.putUChar("n", clientCount);
   w += prefs.putUChar("next", nextClient);
-  w += prefs.putUChar("last", lastClient < 0 ? 0xFF : lastClient);
   prefs.end();
-  if (w != sizeof clients + 3) board_log("cli: NVS save failed (%u bytes)", (unsigned)w);
+  if (w != sizeof clients + 2) board_log("cli: NVS save failed (%u bytes)", (unsigned)w);
 }
 
 // The radio under a slot: ble_link's peer slots, or the Wi-Fi link.
@@ -90,17 +88,13 @@ void cli_begin() {
   prefs.begin("cli", true);
   clientCount = prefs.getUChar("n", 0);
   nextClient = prefs.getUChar("next", 0);
-  lastClient = prefs.getUChar("last", 0xFF);
   if (prefs.getBytes("c", clients, sizeof clients) != sizeof clients || clientCount > MAX_CLIENTS || nextClient >= MAX_CLIENTS) clientCount = nextClient = 0;
-  if (lastClient >= clientCount)  // older NVS without "last": the most recently added slot is the best guess
-    lastClient = clientCount ? (clientCount == MAX_CLIENTS ? (nextClient + MAX_CLIENTS - 1) % MAX_CLIENTS : clientCount - 1) : -1;
   prefs.end();
 }
 
 void cli_forget_all() {
   memset(clients, 0, sizeof clients);
   clientCount = nextClient = 0;
-  lastClient = -1;
   saveClients();
   for (int i = 0; i < SLOTS; i++)
     if (sessions[i].welcomed) drop(i);
@@ -131,7 +125,7 @@ static void pair(int slot, const uint8_t *p, size_t n) {
   if (n != 32 + CLI_ID_LEN) return error(slot, "bad pair request");
   if (slot == CLI_TCP_SLOT) return error(slot, "pair over Bluetooth");  // the pairing window is for whoever is near
   // A computer the board is plugged into by USB is near: no window (the user picked the port in the browser).
-  if (slot != CLI_USB_SLOT && (!ble_pair_window_open() || ble_pair_kind() == 1))
+  if (slot != CLI_USB_SLOT && !ble_pair_window_open())
     return error(slot, "pairing window closed");  // short: fits even MTU 23
   uint8_t priv[32], pub[32], key[CLI_KEY_LEN];
   esp_fill_random(priv, sizeof priv);
@@ -146,16 +140,13 @@ static void pair(int slot, const uint8_t *p, size_t n) {
   }
   memcpy(clients[i].id, id, CLI_ID_LEN);
   memcpy(clients[i].key, key, CLI_KEY_LEN);
-  lastClient = i;  // a successful (re-)pair makes this the current computer; cancel/timeout never reach here
   saveClients();
   uint8_t out[32 + 6 + CLI_MAC_LEN];
   memcpy(out, pub, 32);
   memcpy(out + 32, boardId, 6);
   cli_mac(key, "paired", id, CLI_ID_LEN, NULL, 0, out + 38);
   board_log("cli: paired a new client");
-  // Only close the window once the reply is actually on its way; if it could
-  // not be sent (MTU still small) the computer may retry in the same window.
-  if (plain(slot, CLI_PAIRED, out, sizeof out) && ble_pair_kind() == 2) ble_pair_close_with(BLE_PAIR_PAIRED);
+  plain(slot, CLI_PAIRED, out, sizeof out);  // window stays open till it times out (upstream)
 }
 
 static void hello(int slot, const uint8_t *p, size_t n) {
@@ -168,7 +159,6 @@ static void hello(int slot, const uint8_t *p, size_t n) {
   s.authed = false;
   if (!cli_session(clients[c].key, p + CLI_ID_LEN, bn, s.c2b, s.b2c)) return error(slot, "session failed");
   s.client = c;
-  if (lastClient != c) { lastClient = c; saveClients(); }  // whoever authenticated is the current computer
   s.rx = s.txCtrl = s.txVideo = s.txAudio = 0;
   s.welcomed = true;
   memcpy(out, bn, CLI_NONCE_LEN);
@@ -208,7 +198,6 @@ static void data(int slot, const uint8_t *p, size_t n) {
     gen++;
     board_log(slot == CLI_TCP_SLOT ? "cli: session up (wifi)" : slot == CLI_USB_SLOT ? "cli: session up (usb)" : "cli: session up");
   }
-  board_log("dbg: data slot%d ctr%lu len%d %.24s", slot, (unsigned long)ctr, len, len > 1 ? (const char *)text + 1 : "");
   if (len > 1 && text[0] == 'c') ble_cli_push_cmd((const char *)text + 1, len - 1);
 }
 
@@ -222,9 +211,6 @@ void cli_on_frame(int slot, const uint8_t *p, size_t n) {
 }
 
 void cli_reset(int slot) {
-  board_log("dbg: cli_reset slot%d welcomed%d authed%d", slot,
-            slot >= 0 && slot < SLOTS ? sessions[slot].welcomed : -1,
-            slot >= 0 && slot < SLOTS ? sessions[slot].authed : -1);
   if (slot < 0 || slot >= SLOTS) return;
   sessions[slot].authed = sessions[slot].welcomed = false;
 }
@@ -248,16 +234,6 @@ int cli_slot() {
   return -1;
 }
 
-int cli_paired_count() { return clientCount; }
-
-// Short stable label for the current computer (the protocol carries no name):
-// "PC-XXXX" from its client id, empty when nothing is paired.
-void cli_current_label(char *dst, size_t cap) {
-  int slot = cli_slot();
-  int i = slot >= 0 ? sessions[slot].client : lastClient;
-  if (i < 0 || i >= clientCount) { if (cap) dst[0] = 0; return; }
-  snprintf(dst, cap, "PC-%02X%02X", clients[i].id[0], clients[i].id[1]);
-}
 
 bool cli_send_ctrl(char kind, const char *text, size_t n, uint32_t timeout_ms) {
   int slot = cli_slot();
@@ -271,11 +247,7 @@ bool cli_send_ctrl(char kind, const char *text, size_t n, uint32_t timeout_ms) {
   memcpy(buf + 1, text, n);
   size_t len = cli_seal(s.b2c, CLI_DATA, 'B', s.txCtrl + 1, buf, n + 1, out);
   if (!len) return false;  // sealing failed: nothing was sent, counter untouched
-  uint32_t dbgT0 = millis();
-  bool dbgOk = notify(slot, out, len, false, timeout_ms);
-  board_log("dbg: ctrl '%c' ctr%lu len%u ok%d %lums", kind, (unsigned long)(s.txCtrl + 1), (unsigned)len, dbgOk,
-            (unsigned long)(millis() - dbgT0));
-  if (dbgOk) {
+  if (notify(slot, out, len, false, timeout_ms)) {
     s.txCtrl++;  // the counter advances only for a frame that actually went out
     return true;
   }
