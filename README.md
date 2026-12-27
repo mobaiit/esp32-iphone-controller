@@ -7,6 +7,8 @@
 - 本仓库：https://github.com/mobaiit/esp32-iphone-controller
 - 配套电脑端程序 Muse小助手：https://github.com/mobaiit/muse-helper
 
+![立创·实战派 ESP32-S3 状态页：手机 HID 与电脑 CLI 已连接](docs/images/esp32-device.jpg)
+
 ## 系统组成
 
 完整系统由三部分构成：
